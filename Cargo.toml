@@ -16,12 +16,12 @@ http = "1"
 http-body-util = "0.1"
 humantime = "2"
 humantime-serde = "1.1"
-oxa-anthropic = { path = "../oxa/rust/crates/oxa-anthropic" }
-oxa-chatcompletions = { path = "../oxa/rust/crates/oxa-chatcompletions" }
-oxa-ir = { path = "../oxa/rust/crates/oxa-ir" }
-oxa-modelmap = { path = "../oxa/rust/crates/oxa-modelmap" }
-oxa-responses = { path = "../oxa/rust/crates/oxa-responses" }
-oxa-sse = { path = "../oxa/rust/crates/oxa-sse" }
+oxa-anthropic = "=4.4.1"
+oxa-chatcompletions = "=4.4.1"
+oxa-ir = "=4.4.1"
+oxa-modelmap = "=4.4.1"
+oxa-responses = "=4.4.1"
+oxa-sse = "=4.4.1"
 prometheus-client = "0.26"
 reqwest = { version = "0.13.6", default-features = false, features = ["rustls-no-provider", "stream", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

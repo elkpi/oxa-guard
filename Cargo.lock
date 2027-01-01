@@ -860,6 +860,8 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 [[package]]
 name = "oxa-anthropic"
 version = "4.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdd0b238ed3ea16e0579ad814b4c049e7ee74beacd105331245e1d6aab6418e6"
 dependencies = [
  "oxa-ir",
  "oxa-modelmap",
@@ -870,6 +872,8 @@ dependencies = [
 [[package]]
 name = "oxa-chatcompletions"
 version = "4.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ddccc8f54419957c9bda789c65863a21f97acacf19fee4d1ac6d24f0887a4e4"
 dependencies = [
  "oxa-ir",
  "oxa-modelmap",
@@ -914,6 +918,8 @@ dependencies = [
 [[package]]
 name = "oxa-ir"
 version = "4.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89568ed56ea6cfd7da9fc64c05e3f31b543e2cddba0e16656097ab0e8dbd33fa"
 dependencies = [
  "serde",
  "serde_json",
@@ -922,10 +928,14 @@ dependencies = [
 [[package]]
 name = "oxa-modelmap"
 version = "4.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0df2c3123b9ea4e4d965f127c7087b433831b58b590f3e54e863f8203bae6443"
 
 [[package]]
 name = "oxa-responses"
 version = "4.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "befa123226954f95460f807b54e797a4069746dadab7bf245401e546c1d5affe"
 dependencies = [
  "oxa-ir",
  "oxa-modelmap",
@@ -936,6 +946,8 @@ dependencies = [
 [[package]]
 name = "oxa-sse"
 version = "4.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dafecd562883ffc7a2f8a490890059d6703ae6e910b58c632e8527a46257f47e"
 
 [[package]]
 name = "parking_lot"
