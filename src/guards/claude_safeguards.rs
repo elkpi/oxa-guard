@@ -9,6 +9,98 @@ use crate::classifier::ToolUseInfo;
 use crate::wire::WireError;
 
 const DANGEROUS_TOOL_USE_BETA: &str = "dangerous-tool-use-2026-09-03";
+const MAGPIE_SESSION_HEADER: &str = "x-magpie-session";
+const CLAUDE_SESSION_HEADER: &str = "x-claude-code-session-id";
+const SESSION_HEADERS: &[&str] = &[
+    "x-opencode-session",
+    "x-session-affinity",
+    "x-session-id",
+    "session_id",
+    "session-id",
+    "x-claude-code-session-id",
+    "x-conversation-id",
+    "x-deepseek-harness-session-id",
+    "agent-session-id",
+    "x-mavis-session-id",
+    "x-grok-session-id",
+    "x-magpie-claude-session",
+];
+
+fn session_header_names() -> impl Iterator<Item = &'static str> {
+    std::iter::once(MAGPIE_SESSION_HEADER).chain(SESSION_HEADERS.iter().copied())
+}
+
+/// Copies the source request's session headers onto the classifier request,
+/// falling back to Claude Code's `metadata.user_id` session when no session
+/// header is present.
+pub fn propagate_session(headers: &mut HeaderMap, incoming: &HeaderMap, request_body: &Value) {
+    for name in session_header_names() {
+        if headers.contains_key(name) {
+            continue;
+        }
+        let Some(value) = incoming.get(name) else {
+            continue;
+        };
+        let Some(session) = value.to_str().ok().and_then(valid_session_id) else {
+            continue;
+        };
+        if let Ok(value) = HeaderValue::from_str(&session) {
+            headers.insert(name, value);
+        }
+    }
+    if session_header_names().any(|name| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .is_some_and(|value| !value.is_empty())
+    }) {
+        return;
+    }
+    let Some(session) = session_from_metadata(request_body) else {
+        return;
+    };
+    if let Ok(value) = HeaderValue::from_str(&session) {
+        headers.insert(CLAUDE_SESSION_HEADER, value);
+    }
+}
+
+fn session_from_metadata(body: &Value) -> Option<String> {
+    let user_id = body.pointer("/metadata/user_id")?.as_str()?;
+    let session = metadata_user_id_session(user_id)?;
+    valid_session_id(&session)
+}
+
+fn metadata_user_id_session(user_id: &str) -> Option<String> {
+    let user_id = user_id.trim();
+    if user_id.starts_with('{') {
+        let value: Value = serde_json::from_str(user_id).ok()?;
+        return value
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    if !user_id.starts_with("user_") {
+        return None;
+    }
+    let index = user_id.rfind("_session_")?;
+    if !user_id[..index].contains("_account_") {
+        return None;
+    }
+    Some(user_id[index + "_session_".len()..].to_owned())
+}
+
+fn valid_session_id(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty()
+        || value.len() > 128
+        || value.bytes().any(|byte| byte.is_ascii_control())
+        || HeaderValue::from_str(value).is_err()
+    {
+        return None;
+    }
+    Some(value.to_string())
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct SafeguardsInfo {

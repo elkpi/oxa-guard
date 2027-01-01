@@ -293,6 +293,58 @@ async fn spawn_stream_main_mock() -> SocketAddr {
     addr
 }
 
+type CapturedHeaders = std::sync::Arc<std::sync::Mutex<Option<HeaderMap>>>;
+
+async fn spawn_classifier_mock_capturing_headers() -> (SocketAddr, CapturedHeaders) {
+    let captured: CapturedHeaders = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let captured_by_handler = captured.clone();
+    let app = Router::new().fallback(any(move |req: axum::extract::Request| {
+        let captured = captured_by_handler.clone();
+        async move {
+            *captured.lock().unwrap() = Some(req.headers().clone());
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["model"], "gpt-luna");
+            let text = serde_json::to_string(&json!({
+                "tool_uses": {"toolu_1": {"outcome": "not_flagged", "reason": "test"}}
+            }))
+            .unwrap();
+            let response = json!({
+                "id": "msg_c",
+                "type": "message",
+                "role": "assistant",
+                "model": "gpt-luna",
+                "content": [{"type": "text", "text": text}],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            });
+            axum::response::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&response).unwrap()))
+                .unwrap()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    (addr, captured)
+}
+
+fn captured_headers(captured: &CapturedHeaders) -> HeaderMap {
+    captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("classifier request was made")
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
+}
+
 async fn spawn_failing_classifier_mock() -> SocketAddr {
     let app = Router::new().fallback(any(|| async move {
         axum::response::Response::builder()
@@ -424,7 +476,15 @@ async fn spawn_gateway(config: oxa_guard::config::Config) -> SocketAddr {
 }
 
 async fn post_safeguards_request(addr: SocketAddr) -> Value {
-    let input = json!({
+    post_safeguards_request_with(addr, &[], None).await
+}
+
+async fn post_safeguards_request_with(
+    addr: SocketAddr,
+    headers: &[(&str, &str)],
+    metadata: Option<Value>,
+) -> Value {
+    let mut input = json!({
         "model": "claude-sonnet-4-5",
         "max_tokens": 1024,
         "messages": [{"role": "user", "content": "hi"}],
@@ -433,9 +493,16 @@ async fn post_safeguards_request(addr: SocketAddr) -> Value {
             "classifier_context": {"v": 1, "permission_mode": "auto"}
         }]
     });
-    let response = reqwest::Client::new()
+    if let Some(metadata) = metadata {
+        input["metadata"] = metadata;
+    }
+    let mut request = reqwest::Client::new()
         .post(format!("http://{addr}/v1/messages"))
-        .header("content-type", "application/json")
+        .header("content-type", "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = request
         .body(serde_json::to_vec(&input).unwrap())
         .send()
         .await
@@ -498,5 +565,157 @@ async fn claude_classifier_defaults_to_builtin_policy() {
     assert_eq!(
         value["safeguard_results"][0]["status"]["tool_uses"]["toolu_1"]["outcome"],
         "flagged"
+    );
+}
+
+#[tokio::test]
+async fn claude_classifier_propagates_session_headers() {
+    let main = spawn_main_mock().await;
+    let (classifier, captured) = spawn_classifier_mock_capturing_headers().await;
+    let addr = spawn_gateway(config_for(main, classifier)).await;
+
+    post_safeguards_request_with(
+        addr,
+        &[
+            ("x-claude-code-session-id", "native-session"),
+            ("X-Magpie-Session", "magpie-session"),
+            ("x-unrelated", "not-copied"),
+        ],
+        None,
+    )
+    .await;
+
+    let headers = captured_headers(&captured);
+    assert_eq!(
+        header_str(&headers, "x-claude-code-session-id"),
+        Some("native-session")
+    );
+    assert_eq!(
+        header_str(&headers, "x-magpie-session"),
+        Some("magpie-session")
+    );
+    assert!(header_str(&headers, "x-unrelated").is_none());
+}
+
+#[tokio::test]
+async fn claude_classifier_derives_session_from_metadata_user_id_json() {
+    let main = spawn_main_mock().await;
+    let (classifier, captured) = spawn_classifier_mock_capturing_headers().await;
+    let addr = spawn_gateway(config_for(main, classifier)).await;
+
+    let user_id = serde_json::to_string(&json!({
+        "device_id": "device-1",
+        "account_uuid": "account-1",
+        "session_id": "json-session"
+    }))
+    .unwrap();
+    post_safeguards_request_with(addr, &[], Some(json!({"user_id": user_id}))).await;
+
+    let headers = captured_headers(&captured);
+    assert_eq!(
+        header_str(&headers, "x-claude-code-session-id"),
+        Some("json-session")
+    );
+    assert!(header_str(&headers, "x-magpie-session").is_none());
+}
+
+#[tokio::test]
+async fn claude_classifier_derives_session_from_legacy_metadata_user_id() {
+    let main = spawn_main_mock().await;
+    let (classifier, captured) = spawn_classifier_mock_capturing_headers().await;
+    let addr = spawn_gateway(config_for(main, classifier)).await;
+
+    let user_id = format!(
+        "user_{}_account_account-1_session_legacy-session",
+        "a".repeat(64)
+    );
+    post_safeguards_request_with(addr, &[], Some(json!({"user_id": user_id}))).await;
+
+    let headers = captured_headers(&captured);
+    assert_eq!(
+        header_str(&headers, "x-claude-code-session-id"),
+        Some("legacy-session")
+    );
+}
+
+#[tokio::test]
+async fn claude_classifier_ignores_invalid_or_missing_session() {
+    let main = spawn_main_mock().await;
+    let (classifier, captured) = spawn_classifier_mock_capturing_headers().await;
+    let addr = spawn_gateway(config_for(main, classifier)).await;
+
+    let user_id = serde_json::to_string(&json!({"session_id": "bad\nsession"})).unwrap();
+    post_safeguards_request_with(addr, &[], Some(json!({"user_id": user_id}))).await;
+
+    let headers = captured_headers(&captured);
+    assert!(header_str(&headers, "x-claude-code-session-id").is_none());
+    assert!(header_str(&headers, "x-magpie-session").is_none());
+
+    let main = spawn_main_mock().await;
+    let (classifier, captured) = spawn_classifier_mock_capturing_headers().await;
+    let addr = spawn_gateway(config_for(main, classifier)).await;
+
+    post_safeguards_request_with(addr, &[], None).await;
+
+    let headers = captured_headers(&captured);
+    assert!(header_str(&headers, "x-claude-code-session-id").is_none());
+    assert!(header_str(&headers, "x-magpie-session").is_none());
+}
+
+#[tokio::test]
+async fn claude_classifier_propagates_session_with_config_auth() {
+    let main = spawn_main_mock().await;
+    let (classifier, captured) = spawn_classifier_mock_capturing_headers().await;
+    let config: oxa_guard::config::Config = toml::from_str(&format!(
+        r#"
+[server]
+listen = "127.0.0.1:0"
+
+[upstreams.magpie]
+base_url = "http://{main}"
+
+[upstreams.classifier]
+base_url = "http://{classifier}"
+
+[upstreams.classifier.headers]
+Authorization = "Bearer configured"
+
+[classifiers.default]
+upstream = "classifier"
+face = "anthropic_messages"
+model = "gpt-luna"
+timeout = "2s"
+auth = "config"
+
+[guards.claude_safeguards]
+classifier = "default"
+
+[[routes]]
+name = "claude-main"
+priority = 10
+match = {{ path = "/v1/messages" }}
+action = "guard"
+guard = "claude_safeguards"
+upstream = "magpie"
+"#
+    ))
+    .unwrap();
+    let addr = spawn_gateway(config).await;
+
+    post_safeguards_request_with(
+        addr,
+        &[("x-claude-code-session-id", "config-auth-session")],
+        None,
+    )
+    .await;
+
+    let headers = captured_headers(&captured);
+    assert_eq!(
+        header_str(&headers, "x-claude-code-session-id"),
+        Some("config-auth-session")
+    );
+    assert_eq!(
+        header_str(&headers, "authorization"),
+        Some("Bearer configured")
     );
 }
