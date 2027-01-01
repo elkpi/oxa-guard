@@ -50,7 +50,7 @@ oxa-guard/
 | 日志 | `tracing`, `tracing-subscriber` | 结构化日志 |
 | 指标 | `prometheus-client` 或 `metrics` + exporter | /metrics |
 | URL | `url` | 上游地址 |
-| 协议 | `oxa-ir`, `oxa-anthropic`, `oxa-responses`, `oxa-chatcompletions`, `oxa-sse`, `oxa-modelmap` | 路径依赖 `oxa crates`；发布后切 git tag/registry |
+| 协议 | `oxa-ir`, `oxa-anthropic`, `oxa-responses`, `oxa-chatcompletions`, `oxa-sse`, `oxa-modelmap` | crates.io 发布版本（当前锁定 `=4.4.1`）；升级时显式修改版本并更新 `Cargo.lock` |
 | 测试 | `insta`, `tokio-test`, `axum` test helpers | 快照与集成测试 |
 
 具体版本在实现时锁定，不直接使用 `*` 或不受控的 latest。
@@ -59,10 +59,12 @@ oxa-guard/
 
 - `panic = "unwind"`，每个请求包一层 `catch_unwind`；
 - release：`lto = true`、`codegen-units = 1`、`strip = true`；
-- 静态构建：`rustup target add aarch64-unknown-linux-musl` + `musl-tools`，或 `cargo-zigbuild`；
+- 静态构建：`rustup target add <target>` + `musl-tools`（原生架构，`scripts/build-static.sh`），或 `cargo-zigbuild`（交叉）；`ring` 含 C/汇编代码，需要对应 target 的 C 编译器；
 - TLS 只用 rustls，不引入 `native-tls` / `openssl`；
 - musl 下 DNS：下游用 IP 时无问题；用主机名时考虑 `hickory-resolver`；
-- CI（`.github/workflows/ci.yml`）：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --locked`、`aarch64-unknown-linux-musl` 静态构建；由于当前使用路径依赖 `../oxa/rust/crates/*`，CI 会把 `elkpi/oxa-protocol` 检出到工作区旁的 `oxa/` 目录，并固定到已验证的提交（`OXA_PROTOCOL_REF`）；升级 oxa 时同步更新该提交。
+- CI（`.github/workflows/ci.yml`）：
+  - `test`：原生矩阵 `ubuntu-latest`（amd64）与 `ubuntu-24.04-arm`（arm64），运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked --all-targets`、`cargo build --locked --release`；
+  - `static-build`：在对应架构的原生 runner 上分别构建 `x86_64-unknown-linux-musl`（amd64）与 `aarch64-unknown-linux-musl`（arm64），安装 `musl-tools` / `musl-dev`，通过 `CC_<target>` 与 `CARGO_TARGET_<TARGET>_LINKER` 指向 `musl-gcc`，校验产物为 `statically linked`。
 
 ## 4. 错误处理
 
