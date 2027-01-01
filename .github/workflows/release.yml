@@ -1,0 +1,80 @@
+name: release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach assets to"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  static-build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools musl-dev
+      - name: Configure musl compiler
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cc="$(command -v musl-gcc || command -v "${TARGET%%-*}-linux-musl-gcc")"
+          target_key="${TARGET//-/_}"
+          echo "CC_${target_key}=${cc}" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_${target_key^^}_LINKER=${cc}" >> "$GITHUB_ENV"
+      - name: Build static binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          ./scripts/build-static.sh
+          info="$(file "target/${TARGET}/release/oxa-guard")"
+          echo "$info"
+          case "$info" in
+            *"statically linked"*|*"static-pie linked"*) ;;
+            *)
+              echo "expected a statically linked binary" >&2
+              exit 1
+              ;;
+          esac
+      - name: Package asset
+        env:
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          mkdir -p dist
+          asset="oxa-guard-${TAG}-${TARGET}"
+          cp "target/${TARGET}/release/oxa-guard" "dist/${asset}"
+          chmod 755 "dist/${asset}"
+          (cd dist && sha256sum "${asset}" > "${asset}.sha256")
+      - name: Upload release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          asset="oxa-guard-${TAG}-${TARGET}"
+          gh release upload "${TAG}" "dist/${asset}" "dist/${asset}.sha256" --repo "${{ github.repository }}" --clobber
