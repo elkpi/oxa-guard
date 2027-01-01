@@ -165,7 +165,12 @@ impl Classifier {
         let mut url = upstream.base_url.clone();
         url.set_path(face_path(config.face));
 
-        let headers = build_headers(config, upstream, auth_headers);
+        let mut headers = build_headers(config, upstream, auth_headers);
+        crate::guards::claude_safeguards::propagate_session(
+            &mut headers,
+            auth_headers,
+            request_body,
+        );
         let send = async {
             let response = self
                 .client
