@@ -70,9 +70,10 @@ pub struct LoggingConfig {
     pub file: Option<PathBuf>,
     #[serde(default)]
     pub rotation: LogRotation,
-    /// Optional single-file size limit in bytes; rotation also triggers when exceeded.
-    #[serde(default)]
-    pub max_file_size_bytes: Option<u64>,
+    /// Optional single-file size limit, e.g. `10M` or `1G` (1024-based).
+    /// A plain byte count is also accepted.
+    #[serde(default, deserialize_with = "deserialize_max_file_size")]
+    pub max_file_size: Option<u64>,
     /// Maximum number of rotated log files kept (excluding the current file).
     #[serde(default = "default_max_log_files")]
     pub max_log_files: usize,
@@ -98,7 +99,7 @@ impl Default for LoggingConfig {
             format: default_log_format(),
             file: None,
             rotation: LogRotation::default(),
-            max_file_size_bytes: None,
+            max_file_size: None,
             max_log_files: default_max_log_files(),
             log_request_bodies: false,
             log_response_bodies: false,
@@ -302,9 +303,9 @@ impl Config {
                 "logging.file must not be empty".to_string(),
             ));
         }
-        if self.logging.max_file_size_bytes == Some(0) {
+        if self.logging.max_file_size == Some(0) {
             return Err(ConfigError::Validation(
-                "logging.max_file_size_bytes must be greater than 0".to_string(),
+                "logging.max_file_size must be greater than 0".to_string(),
             ));
         }
         if self.logging.max_log_files == 0 {
@@ -467,6 +468,64 @@ fn default_log_format() -> String {
 
 fn default_max_log_files() -> usize {
     30
+}
+
+fn deserialize_max_file_size<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SizeValue {
+        Text(String),
+        Bytes(u64),
+    }
+
+    match Option::<SizeValue>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(SizeValue::Bytes(bytes)) => Ok(Some(bytes)),
+        Some(SizeValue::Text(text)) => parse_max_file_size(&text)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+fn parse_max_file_size(value: &str) -> Result<u64, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("invalid max_file_size: empty value".to_string());
+    }
+    let digits_end = trimmed
+        .char_indices()
+        .take_while(|(_, ch)| ch.is_ascii_digit())
+        .map(|(index, ch)| index + ch.len_utf8())
+        .last()
+        .unwrap_or(0);
+    if digits_end == 0 {
+        return Err(format!(
+            "invalid max_file_size {value:?}: expected digits with optional K/M/G/T unit"
+        ));
+    }
+    let (digits, unit) = trimmed.split_at(digits_end);
+    let unit = unit.trim();
+    let multiplier: u64 = match unit.to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1024,
+        "m" | "mb" | "mib" => 1024 * 1024,
+        "g" | "gb" | "gib" => 1024 * 1024 * 1024,
+        "t" | "tb" | "tib" => 1024 * 1024 * 1024 * 1024,
+        _ => {
+            return Err(format!(
+                "invalid max_file_size unit {unit:?} in {value:?} (use K/M/G/T or KiB/MiB/GiB/TiB)"
+            ));
+        }
+    };
+    let number: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid max_file_size number in {value:?}"))?;
+    number
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("max_file_size {value:?} is too large"))
 }
 
 fn default_metrics_enabled() -> bool {
