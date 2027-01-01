@@ -34,6 +34,7 @@
   - 入站无会话 header 时，从 Claude `/v1/messages` body 的 `metadata.user_id` 兜底解析，兼容两种 Claude Code 格式：2.x 的 JSON 字符串形式（取 `session_id`）和 1.x 的 `user_<hash>_account_<uuid>_session_<uuid>` 形式（取 `_session_` 之后部分）；仅在解析成功且通过校验时，在分类器请求设置 `x-claude-code-session-id: <id>`。
   - 校验：trim 后非空、长度 ≤ 128 字节、不含控制字符、可作为合法 header 值，否则忽略。
   - 不携带完整 `metadata`，不生成随机会话 id；入站无会话信息时行为不变。
+  - 同一套提取逻辑也用于请求日志的 `session_id` 字段（`X-Magpie-Session` → agent 会话 header → `metadata.user_id` 兜底），便于按会话检索日志。
 - 不重试；超时即失败。
 
 ## 4. 结果映射
