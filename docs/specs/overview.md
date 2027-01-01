@@ -75,7 +75,7 @@ oxa-guard 是**透明 auto-review 网关**。它在不改动 agent 与下游网�
 - reviewer 走同一个 `model_provider`（当前 `custom` → magpie），模型来自模型目录的 `auto_review_model_override` 或默认 `codex-auto-review`。
 - reviewer 默认偏好 low reasoning effort。
 - `https://api.openai.com/v1/decisions`（ARC / cyber safety）不走模型 provider，网关无法拦截。
-- 本机 Codex：`0.177.3`，`model_provider = "custom"`，`base_url = "http://192.168.6.16:3425/v1"`，`wire_api = "responses"`，`model_catalog_url = "http://192.168.6.16:8317/v1/models"`（8317 当前从本机不可达，需要单独确认）。
+- 已验证 Codex：`0.177.3`，`model_provider = "custom"`，`base_url = "http://127.0.0.1:3425/v1"`，`wire_api = "responses"`，`model_catalog_url = "http://127.0.0.1:8317/v1/models"`（catalog 为独立服务，可达性需在部署时确认）。
 
 ### 5.3 DeepSeek Harness Auto review（dsh）
 

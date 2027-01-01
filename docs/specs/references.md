@@ -20,10 +20,12 @@
 
 ## 4. oxa
 
-- `/home/ping/work/oxa/README.md`
-- `/home/ping/work/oxa/spec/00-scope-and-architecture.md`
-- `/home/ping/work/oxa/spec/03-model-handling.md`
-- `/home/ping/work/oxa/rust/README.md`
+`oxa` 仓库内的参考文件：
+
+- `README.md`
+- `spec/00-scope-and-architecture.md`
+- `spec/03-model-handling.md`
+- `rust/README.md`
 
 ## 5. 参考实现
 

@@ -2,7 +2,7 @@
 
 > 注：本文件是历史交接记录；当前规范以 [docs/specs/README.md](docs/specs/README.md) 为准。
 >
-> 来源：`/home/ping/work/magpie-claude-automode` 的 Claude 会话（2026-12-12 ~ 2026-12-13）。
+> 来源：本地 `magpie-claude-automode` 仓库的 Claude 会话（2026-12-12 ~ 2026-12-13）。
 > 目的：把之前关于 Claude Code auto mode、Codex auto-review、oxa 的调研结论和设计判断带到本项目，避免重复调研。
 > 状态：**方案评估阶段，尚未写代码**。本仓库目前只有 `.git`，没有提交。
 
@@ -30,7 +30,7 @@
 ## 2. 用户约束与背景
 
 - Claude Code 当前配置：
-  - `ANTHROPIC_BASE_URL=http://192.168.6.16:3425`（magpie）
+  - `ANTHROPIC_BASE_URL=http://<magpie-host>:<port>`（magpie）
   - `CLAUDE_CODE_AUTO_MODE_SERVER=1`
   - `CLAUDE_CODE_AUTO_MODE_MODEL=claude-auto-mode`
   - 各档位 `ANTHROPIC_DEFAULT_*` 指向 `gpt-sol` / `gpt-terra` / `gpt-luna` 等路由组。
@@ -39,7 +39,7 @@
 - 要消除“this session isn't eligible because your requests go through …”这条 notice，且**不走旧版本地分类器**。
 - 同时考虑 Codex 的 auto-review。
 - 可能用 Rust 实现；要求能编译成类似 Go 的纯静态单文件。
-- 上游链路尚未最终确认：用户粘贴的 notice 里点名 `ocic-sip-boe.byted.org`，但用户明确说“我们这个项目不是 ocic 的”。**ocic 只是 notice 点名的网关，不是已确认的项目上游**；实际链路待确认。
+- 上游链路尚未最终确认：用户粘贴的 notice 里点名了一个网关域名，但用户明确说“我们这个项目不是该网关的”。**notice 点名的网关只是排障线索，不是已确认的项目上游**；实际链路待确认。
 
 ---
 
@@ -107,8 +107,8 @@
 
 ### 3.2 magpie 当前行为
 
-- 本机版本：`magpie 0.1.6250`，二进制 `/home/ping/app/magpie/magpie-cli-linux-arm64`。
-- 源码解压：`/home/ping/work/.magpie-src/magpie-main`（tarball，可能不完整，但关键文件在）。
+- 本机版本：`magpie 0.1.6250`，Linux arm64 二进制。
+- 源码：本地解压的 magpie 源码树（tarball，可能不完整，但关键文件在）。
 - `internal/gateway/automode.go`：
   - `serverReview(p, asked, body)`：对非 `AutoModeReviewed` 的路由删除 `safeguards` 和 `dangerous-tool-use` beta。
   - `AutoModeReviewed`：只认 Claude 订阅、`api.anthropic.com`、以及 relay 上的 Claude 模型名。
@@ -140,19 +140,19 @@
   - 找不到时回退父模型。
 - reviewer 默认偏好 **low reasoning effort**；网关可以改写 `reasoning.effort`。
 - 另有 `https://api.openai.com/v1/decisions`（ARC / cyber safety）**不走模型 provider**，网关无法拦截。
-- 本机 Codex：`0.177.3`，配置 `~/.codex/config.toml`，`model_provider = "custom"`，`base_url = "http://192.168.6.16:3425/v1"`，`wire_api = "responses"`，`model_catalog_url = "http://192.168.6.16:8317/v1/models"`。
+- 本机 Codex：`0.177.3`，配置 `~/.codex/config.toml`，`model_provider = "custom"`，`base_url = "http://<magpie-host>:<port>/v1"`，`wire_api = "responses"`，`model_catalog_url = "http://<catalog-host>:<port>/v1/models"`。
 
 参考：
 - https://learn.chatgpt.com/docs/sandboxing/auto-review
 - https://learn.chatgpt.com/docs/config-file/config-reference
 - https://github.com/openai/codex/blob/main/codex-rs/core/src/guardian/reviewer_config.rs
-- 源码本地克隆：`/home/ping/work/.codex-src/repo`
+- 源码：本地克隆的 codex 源码仓库。
 
 ### 3.4 oxa 的定位
 
-- `/home/ping/work/oxa` 是**纯协议转换库**（Go / TS / Rust / Python / C++），不是 proxy、不是 router、不做 HTTP 转发。
+- `oxa` 仓库是**纯协议转换库**（Go / TS / Rust / Python / C++），不是 proxy、不是 router、不做 HTTP 转发。
 - 有 SystemOne Jev face（`spec/17-systemone-jev.md`）。
-- Rust workspace：`/home/ping/work/oxa/rust`，edition 2024。
+- Rust workspace：`oxa` 仓库的 `rust/`，edition 2024。
 - 对 `oxa-guard`：
   - v1 **可以不用 oxa**：下游 magpie 已经做协议转换，网关保持协议原生即可。
   - 需要直连异构 provider（绕过 magpie）时，再引入 oxa 做分类器协议转换。
@@ -164,7 +164,7 @@
 
 ```
 Claude Code ──┐
-              ├──> oxa-guard (127.0.0.1:3426) ──> magpie (192.168.6.16:3425) ──> provider/group
+              ├──> oxa-guard (127.0.0.1:3426) ──> magpie (<magpie-host>:<port>) ──> provider/group
 Codex ────────┘
 ```
 
@@ -213,7 +213,7 @@ Codex ────────┘
 ```toml
 [server]
 listen   = "127.0.0.1:3426"
-upstream = "http://192.168.6.16:3425"
+upstream = "http://127.0.0.1:3425"
 stream_idle_timeout = "10m"
 
 [claude_code]
@@ -272,7 +272,7 @@ reviewer_markers    = ["guardian", "auto_review", "approval request"]
 5. **分类器组**：复用 `group/claude-auto-mode` vs 新建 `group/automode-safeguards`（推荐新建）。
 6. **隐私预算**：24k / 2k / 500 默认是否接受。
 7. **失败策略**：fail-closed 是否接受。
-8. **实际链路**：notice 点名的 ocic 不是已确认的项目上游；需要确认实际 Claude Code/Codex 的请求链路。
+8. **实际链路**：notice 点名的网关不是已确认的项目上游；需要确认实际 Claude Code/Codex 的请求链路。
 9. **验收标准与测试环境**：隔离 magpie + mock 下游，还是直接真实链路。
 
 ---
@@ -290,7 +290,7 @@ reviewer_markers    = ["guardian", "auto_review", "approval request"]
 
 ## 9. 环境与静态构建
 
-- 机器：aarch64，Debian 13，glibc 2.41。
+- 验证环境：aarch64 Linux（glibc）。
 - Rust：`rustc 1.97.1` / `cargo 1.97.1` / `rustup 1.29.0`。
 - 已安装 target：`aarch64-unknown-linux-gnu`；**没有** musl target / `musl-gcc` / `cross` / `cargo-zigbuild` / `zig`。
 - Rust 静态构建配方：

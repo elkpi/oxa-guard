@@ -11,7 +11,7 @@ format = "text"
 # max_log_files = 30            # 最多保留的日志文件数（含当前文件）
 
 [upstreams.magpie]
-base_url = "http://192.168.6.16:3425"
+base_url = "http://127.0.0.1:3425" # 替换为实际下游地址
 
 # M1 只实现 passthrough；guard 路由在 M2+ 接入。
 [[routes]]

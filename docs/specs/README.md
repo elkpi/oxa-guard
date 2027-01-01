@@ -21,7 +21,7 @@
 | [runtime.md](runtime.md) | Rust 工程结构、依赖、错误处理、安全、可观测性 |
 | [testing.md](testing.md) | 测试策略、M0 抓包清单、真实 agent 验证 |
 | [roadmap.md](roadmap.md) | 里程碑、验收标准、未决问题 |
-| [references.md](references.md) | 外部文档与本地参考路径 |
+| [references.md](references.md) | 外部文档与参考资料 |
 
 ## 规范维护约定
 

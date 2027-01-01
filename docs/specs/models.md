@@ -22,7 +22,7 @@ upstream = "codex-catalog"
 rewrite_path = "/v1/models"
 ```
 
-- `upstream` 的 base_url 可以与 chat upstream 不同（Codex 的 8317 catalog 单独配置）。
+- `upstream` 的 base_url 可以与 chat upstream 不同（Codex 的 catalog 单独配置）。
 - 认证、query、header 原样转发；不解析模型列表，不做缓存（后续可加 TTL 缓存）。
 - 客户端配置：
   - Claude Code：`ANTHROPIC_BASE_URL` 指向网关即可，模型列表走网关 `/v1/models`。
@@ -42,5 +42,5 @@ rewrite_path = "/v1/models"
 ## 3. 未决
 
 - Claude Code 期望的 `/v1/models` schema（Anthropic 风格还是 OpenAI 风格）需要 M0 抓包确认。
-- Codex 的 `model_catalog_url` 是独立服务（8317），当前从本机不可达；需要确认是否由网关代理或直接在 Codex 配置中指向网关。
+- Codex 的 `model_catalog_url` 是独立服务；可达性需在部署时确认，并确认是否由网关代理或直接在 Codex 配置中指向网关。
 - 是否需要在 v1.1 引入受控目录，取决于 context window 和模型可见性问题的实际影响。

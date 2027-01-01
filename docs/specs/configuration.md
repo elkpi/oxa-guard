@@ -26,10 +26,10 @@ enabled = true
 path = "/metrics"
 
 [upstreams.magpie]
-base_url = "http://192.168.6.16:3425"
+base_url = "http://127.0.0.1:3425"
 
 [upstreams.codex-catalog]
-base_url = "http://192.168.6.16:8317"
+base_url = "http://127.0.0.1:8317"
 
 [classifiers.default]
 upstream = "magpie"
