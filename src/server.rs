@@ -6,14 +6,20 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bytes::{Bytes, BytesMut};
-use http::StatusCode;
+use futures_util::StreamExt;
+use http::header::CONTENT_TYPE;
+use http::{HeaderMap, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::json;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::config::Config;
 use crate::metrics::Metrics;
-use crate::proxy::Proxy;
-use crate::route::{Action, RequestMeta, RouteMatcher};
+use crate::pipeline::{self, RoutePlan};
+use crate::protocol::{StreamDecoder, StreamEncoder};
+use crate::proxy::{Proxy, filter_response_headers};
+use crate::route::{Action, Face, RequestMeta, RouteMatcher, infer_face};
+use crate::sse::{SseParser, encode_frame};
 
 #[derive(Clone)]
 struct AppState {
@@ -109,17 +115,52 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
 
     if route.action == Action::Guard {
         state.metrics.errors_total.inc();
-        return error_response(
-            StatusCode::NOT_IMPLEMENTED,
-            "guard is not implemented in M1",
-        );
+        return error_response(StatusCode::NOT_IMPLEMENTED, "guard is not implemented yet");
     }
 
-    let req = if let Some(bytes) = body_bytes {
+    let plan = infer_face(&path).map(|source| RoutePlan::new(route, source));
+
+    let mut outbound_body = body_bytes;
+    if let Some(plan) = &plan
+        && plan.needs_request_transform()
+    {
+        let Some(bytes) = outbound_body.as_ref() else {
+            state.metrics.errors_total.inc();
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "request body is required for protocol conversion",
+            );
+        };
+        match pipeline::transform_request(plan, bytes) {
+            Ok(transformed) => outbound_body = Some(Bytes::from(transformed)),
+            Err(error) => {
+                state.metrics.errors_total.inc();
+                tracing::warn!(%error, route = %route.name, "request transform failed");
+                return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+            }
+        }
+    }
+
+    let req = if let Some(bytes) = outbound_body {
         Request::from_parts(parts, Body::from(bytes))
     } else {
         Request::from_parts(parts, body.expect("body is present"))
     };
+
+    let cross_face = plan.as_ref().is_some_and(|plan| plan.source != plan.target);
+
+    if cross_face {
+        let plan = plan.as_ref().expect("cross-face plan exists");
+        let upstream = match state.proxy.forward_upstream(req, route).await {
+            Ok(response) => response,
+            Err(error) => {
+                state.metrics.errors_total.inc();
+                tracing::warn!(%error, route = %route.name, "upstream request failed");
+                return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+            }
+        };
+        return convert_upstream_response(upstream, plan, state.metrics.clone()).await;
+    }
 
     match state.proxy.forward(req, route).await {
         Ok(response) => response,
@@ -129,6 +170,176 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
             error_response(StatusCode::BAD_GATEWAY, &error.to_string())
         }
     }
+}
+
+async fn convert_upstream_response(
+    upstream: reqwest::Response,
+    plan: &RoutePlan<'_>,
+    metrics: Arc<Metrics>,
+) -> Response {
+    let status = upstream.status();
+    let headers = filter_response_headers(upstream.headers());
+    if !status.is_success() {
+        return response_with_body(status, headers, Body::from_stream(upstream.bytes_stream()));
+    }
+
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if content_type.starts_with("text/event-stream") {
+        return convert_stream_response(
+            upstream,
+            status,
+            headers,
+            plan.source,
+            plan.target,
+            metrics,
+        );
+    }
+
+    let bytes = match upstream.bytes().await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            metrics.errors_total.inc();
+            return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+        }
+    };
+    match pipeline::transform_response(plan, &bytes) {
+        Ok(transformed) => {
+            let mut headers = headers;
+            headers.remove("content-length");
+            response_with_body(status, headers, Body::from(transformed))
+        }
+        Err(error) => {
+            metrics.errors_total.inc();
+            tracing::warn!(%error, route = %plan.route.name, "response transform failed");
+            error_response(StatusCode::BAD_GATEWAY, &error.to_string())
+        }
+    }
+}
+
+fn convert_stream_response(
+    upstream: reqwest::Response,
+    status: StatusCode,
+    headers: HeaderMap,
+    source: Face,
+    target: Face,
+    metrics: Arc<Metrics>,
+) -> Response {
+    let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let mut stream = upstream.bytes_stream();
+
+    tokio::spawn(async move {
+        let mut decoder = StreamDecoder::new(target);
+        let mut encoder = StreamEncoder::new(source);
+        let mut parser = SseParser::new();
+
+        while let Some(chunk) = stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    for frame in parser.push(&bytes) {
+                        if let Err(error) =
+                            process_sse_frame(frame, &mut decoder, &mut encoder, &sender).await
+                        {
+                            metrics.errors_total.inc();
+                            tracing::warn!(%error, "stream conversion failed");
+                            let _ = sender.send(Err(std::io::Error::other(error))).await;
+                            return;
+                        }
+                    }
+                }
+                Err(error) => {
+                    metrics.errors_total.inc();
+                    let _ = sender
+                        .send(Err(std::io::Error::other(error.to_string())))
+                        .await;
+                    return;
+                }
+            }
+        }
+
+        if let Some(frame) = parser.finish()
+            && let Err(error) = process_sse_frame(frame, &mut decoder, &mut encoder, &sender).await
+        {
+            metrics.errors_total.inc();
+            let _ = sender.send(Err(std::io::Error::other(error))).await;
+            return;
+        }
+
+        match decoder.flush() {
+            Ok(events) => {
+                for event in events {
+                    if let Err(error) = emit_event(&event, &mut encoder, &sender).await {
+                        metrics.errors_total.inc();
+                        let _ = sender.send(Err(std::io::Error::other(error))).await;
+                        return;
+                    }
+                }
+            }
+            Err(error) => {
+                metrics.errors_total.inc();
+                let _ = sender
+                    .send(Err(std::io::Error::other(error.to_string())))
+                    .await;
+                return;
+            }
+        }
+
+        if source == Face::OpenAiChatCompletions {
+            let _ = sender
+                .send(Ok(Bytes::from_static(b"data: [DONE]\n\n")))
+                .await;
+        }
+    });
+
+    let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response.headers_mut().remove("content-length");
+    response
+}
+
+async fn process_sse_frame(
+    frame: oxa_sse::Frame,
+    decoder: &mut StreamDecoder,
+    encoder: &mut StreamEncoder,
+    sender: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+) -> Result<(), String> {
+    if frame.data.is_empty() {
+        return Ok(());
+    }
+    let text = std::str::from_utf8(&frame.data).map_err(|error| error.to_string())?;
+    if text == "[DONE]" {
+        return Ok(());
+    }
+    let events = decoder.feed_json(text).map_err(|error| error.to_string())?;
+    for event in events {
+        emit_event(&event, encoder, sender).await?;
+    }
+    Ok(())
+}
+
+async fn emit_event(
+    event: &oxa_ir::Event,
+    encoder: &mut StreamEncoder,
+    sender: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+) -> Result<(), String> {
+    let frames = encoder.apply(event).map_err(|error| error.to_string())?;
+    for frame in frames {
+        sender
+            .send(Ok(Bytes::from(encode_frame(&frame))))
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn response_with_body(status: StatusCode, headers: HeaderMap, body: Body) -> Response {
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
 }
 
 fn is_llm_path(path: &str) -> bool {

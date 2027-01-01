@@ -5,10 +5,12 @@ use serde_json::Value;
 use crate::config::{MatchConfig, RouteConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum Face {
+    #[serde(rename = "anthropic_messages")]
     AnthropicMessages,
+    #[serde(rename = "openai_responses")]
     OpenAiResponses,
+    #[serde(rename = "openai_chat_completions")]
     OpenAiChatCompletions,
 }
 
@@ -21,12 +23,15 @@ pub enum Action {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
 pub enum TargetFace {
     #[default]
+    #[serde(rename = "same")]
     Same,
+    #[serde(rename = "anthropic_messages")]
     AnthropicMessages,
+    #[serde(rename = "openai_responses")]
     OpenAiResponses,
+    #[serde(rename = "openai_chat_completions")]
     OpenAiChatCompletions,
 }
 
@@ -59,9 +64,12 @@ impl RouteMatcher {
     }
 
     pub fn needs_body(&self) -> bool {
-        self.routes
-            .iter()
-            .any(|route| !route.match_.model.is_empty() || !route.match_.system_prefix.is_empty())
+        self.routes.iter().any(|route| {
+            !route.match_.model.is_empty()
+                || !route.match_.system_prefix.is_empty()
+                || route.model.is_some()
+                || route.target != TargetFace::Same
+        })
     }
 
     pub fn match_request(&self, meta: &RequestMeta<'_>) -> Option<&RouteConfig> {
