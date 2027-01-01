@@ -1,0 +1,282 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Deserialize;
+use thiserror::Error;
+use url::Url;
+
+use crate::route::{Action, Face, TargetFace};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub logging: LoggingConfig,
+    #[serde(default)]
+    pub metrics: MetricsConfig,
+    #[serde(default)]
+    pub upstreams: BTreeMap<String, UpstreamConfig>,
+    #[serde(default)]
+    pub routes: Vec<RouteConfig>,
+    /// Reserved for adapters; M2+ validates these.
+    #[serde(default)]
+    pub guards: BTreeMap<String, toml::Value>,
+    /// Reserved for adapters; M2+ validates these.
+    #[serde(default)]
+    pub classifiers: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    #[serde(default = "default_listen")]
+    pub listen: SocketAddr,
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    #[serde(default = "default_connect_timeout", with = "humantime_serde")]
+    pub upstream_connect_timeout: Duration,
+    #[serde(default = "default_read_timeout", with = "humantime_serde")]
+    pub upstream_read_timeout: Duration,
+    #[serde(default = "default_stream_idle_timeout", with = "humantime_serde")]
+    pub stream_idle_timeout: Duration,
+    #[serde(default = "default_shutdown_grace", with = "humantime_serde")]
+    pub shutdown_grace: Duration,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listen: default_listen(),
+            max_body_bytes: default_max_body_bytes(),
+            upstream_connect_timeout: default_connect_timeout(),
+            upstream_read_timeout: default_read_timeout(),
+            stream_idle_timeout: default_stream_idle_timeout(),
+            shutdown_grace: default_shutdown_grace(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoggingConfig {
+    #[serde(default = "default_log_level")]
+    pub level: String,
+    #[serde(default = "default_log_format")]
+    pub format: String,
+    #[serde(default)]
+    pub log_request_bodies: bool,
+    #[serde(default)]
+    pub log_response_bodies: bool,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: default_log_level(),
+            format: default_log_format(),
+            log_request_bodies: false,
+            log_response_bodies: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsConfig {
+    #[serde(default = "default_metrics_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_metrics_path")]
+    pub path: String,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_metrics_enabled(),
+            path: default_metrics_path(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamConfig {
+    pub base_url: Url,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteConfig {
+    pub name: String,
+    #[serde(default = "default_priority")]
+    pub priority: u32,
+    #[serde(rename = "match")]
+    pub match_: MatchConfig,
+    #[serde(default)]
+    pub action: Action,
+    #[serde(default)]
+    pub guard: Option<String>,
+    pub upstream: String,
+    #[serde(default)]
+    pub source: Option<Face>,
+    #[serde(default)]
+    pub target: TargetFace,
+    #[serde(default)]
+    pub rewrite_path: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default)]
+    pub response_model: Option<String>,
+    #[serde(default)]
+    pub on_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MatchConfig {
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    #[serde(default, deserialize_with = "string_or_vec::deserialize")]
+    pub model: Vec<String>,
+    #[serde(default, deserialize_with = "string_or_vec::deserialize")]
+    pub system_prefix: Vec<String>,
+    #[serde(default)]
+    pub header: BTreeMap<String, String>,
+    #[serde(default)]
+    pub protocol: Option<Face>,
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("read config: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("parse config: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("invalid config: {0}")]
+    Validation(String),
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path)?;
+        let config: Self = toml::from_str(&text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.upstreams.is_empty() {
+            return Err(ConfigError::Validation(
+                "at least one upstream is required".to_string(),
+            ));
+        }
+
+        let mut names = BTreeSet::new();
+        for route in &self.routes {
+            if !names.insert(route.name.clone()) {
+                return Err(ConfigError::Validation(format!(
+                    "duplicate route name: {}",
+                    route.name
+                )));
+            }
+            if !self.upstreams.contains_key(&route.upstream) {
+                return Err(ConfigError::Validation(format!(
+                    "route {} references unknown upstream {}",
+                    route.name, route.upstream
+                )));
+            }
+            match route.action {
+                Action::Guard if route.guard.is_none() => {
+                    return Err(ConfigError::Validation(format!(
+                        "route {} has action=guard but no guard",
+                        route.name
+                    )));
+                }
+                Action::Passthrough if route.guard.is_some() => {
+                    return Err(ConfigError::Validation(format!(
+                        "route {} has action=passthrough but specifies a guard",
+                        route.name
+                    )));
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
+    }
+}
+
+mod string_or_vec {
+    use serde::{Deserialize, Deserializer};
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum OneOrMany {
+            One(String),
+            Many(Vec<String>),
+        }
+
+        match OneOrMany::deserialize(deserializer)? {
+            OneOrMany::One(value) => Ok(vec![value]),
+            OneOrMany::Many(values) => Ok(values),
+        }
+    }
+}
+
+fn default_listen() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 3426))
+}
+
+fn default_max_body_bytes() -> usize {
+    32 * 1024 * 1024
+}
+
+fn default_connect_timeout() -> Duration {
+    Duration::from_secs(10)
+}
+
+fn default_read_timeout() -> Duration {
+    Duration::from_secs(600)
+}
+
+fn default_stream_idle_timeout() -> Duration {
+    Duration::from_secs(600)
+}
+
+fn default_shutdown_grace() -> Duration {
+    Duration::from_secs(10)
+}
+
+fn default_log_level() -> String {
+    "info".to_string()
+}
+
+fn default_log_format() -> String {
+    "text".to_string()
+}
+
+fn default_metrics_enabled() -> bool {
+    true
+}
+
+fn default_metrics_path() -> String {
+    "/metrics".to_string()
+}
+
+fn default_priority() -> u32 {
+    100
+}
