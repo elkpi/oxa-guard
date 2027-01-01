@@ -35,7 +35,7 @@ fn file_logging_json_format_writes_structured_lines() {
     tracing::error!(route = "smoke", "json file line");
     guard.flush().unwrap();
 
-    let current = dir.join("oxa-guard_rCURRENT.log");
+    let current = dir.join("oxa-guard.log");
     let text = fs::read_to_string(&current).unwrap();
     let record = text
         .lines()

@@ -116,18 +116,37 @@ fn build_file_writer(
     logging: &LoggingConfig,
     path: &Path,
 ) -> anyhow::Result<(ArcFileLogWriter, FileLogWriterHandle)> {
-    let file_spec = FileSpec::try_from(path.to_path_buf())
+    let path = if path.is_relative() {
+        std::env::current_dir()
+            .context("resolve current directory for logging.file")?
+            .join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let file_spec = FileSpec::try_from(path.clone())
         .with_context(|| format!("invalid logging.file {}", path.display()))?;
     FileLogWriter::builder(file_spec)
         .rotate(
             rotation_criterion(logging),
-            Naming::Timestamps,
+            Naming::TimestampsCustomFormat {
+                current_infix: None,
+                format: file_name_format(logging.rotation),
+            },
             Cleanup::KeepLogFiles(logging.max_log_files),
         )
         .append()
         .write_mode(WriteMode::BufferAndFlush)
+        .create_symlink(path.clone())
         .try_build_with_handle()
         .with_context(|| format!("initialize log file {}", path.display()))
+}
+
+fn file_name_format(rotation: LogRotation) -> &'static str {
+    match rotation {
+        LogRotation::Minutely => "%Y-%m-%d-%H-%M",
+        LogRotation::Hourly => "%Y-%m-%d-%H",
+        LogRotation::Daily => "%Y-%m-%d",
+    }
 }
 
 fn rotation_criterion(logging: &LoggingConfig) -> Criterion {
@@ -168,5 +187,12 @@ mod tests {
             criterion(LogRotation::Daily, Some(1024)),
             "AgeOrSize(Day, 1024)"
         );
+    }
+
+    #[test]
+    fn maps_rotation_to_file_name_format() {
+        assert_eq!(file_name_format(LogRotation::Daily), "%Y-%m-%d");
+        assert_eq!(file_name_format(LogRotation::Hourly), "%Y-%m-%d-%H");
+        assert_eq!(file_name_format(LogRotation::Minutely), "%Y-%m-%d-%H-%M");
     }
 }
