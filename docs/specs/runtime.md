@@ -64,7 +64,7 @@ oxa-guard/
 - musl 下 DNS：下游用 IP 时无问题；用主机名时考虑 `hickory-resolver`；
 - CI（`.github/workflows/ci.yml`）：
   - `test`：原生矩阵 `ubuntu-latest`（amd64）与 `ubuntu-24.04-arm`（arm64），运行 `cargo fmt --check`、`cargo clippy --locked --all-targets -- -D warnings`、`cargo test --locked --all-targets`、`cargo build --locked --release`；
-  - `static-build`：在对应架构的原生 runner 上分别构建 `x86_64-unknown-linux-musl`（amd64）与 `aarch64-unknown-linux-musl`（arm64），安装 `musl-tools` / `musl-dev`，通过 `CC_<target>` 与 `CARGO_TARGET_<TARGET>_LINKER` 指向 `musl-gcc`，校验产物为 `statically linked`。
+  - `static-build`：在对应架构的原生 runner 上分别构建 `x86_64-unknown-linux-musl`（amd64）与 `aarch64-unknown-linux-musl`（arm64），安装 `musl-tools` / `musl-dev`，通过 `CC_<target>` 与 `CARGO_TARGET_<TARGET>_LINKER` 指向 `musl-gcc`，校验产物为静态链接（`statically linked` 或 `static-pie linked`）。
 
 ## 4. 错误处理
 
