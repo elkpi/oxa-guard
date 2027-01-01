@@ -7,7 +7,7 @@ format = "text"
 # 可选：同时写入本地文件；相对路径按配置文件所在目录解析。
 # file = "/var/log/oxa-guard/oxa-guard.log"
 # rotation = "daily"            # minutely | hourly | daily（本地时区）
-# max_file_size_bytes = 104857600
+# max_file_size = "100M"        # 单文件大小上限（K/M/G/T，1024 进制；也可写字节数）
 # max_log_files = 30            # 轮转后保留的历史文件数（不含当前文件）
 
 [upstreams.magpie]
