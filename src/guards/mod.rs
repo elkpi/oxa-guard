@@ -1,3 +1,4 @@
+pub mod claude_safeguards;
 pub mod codex_review;
 pub mod dsh_review;
 
