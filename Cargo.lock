@@ -858,6 +858,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
+name = "oxa-anthropic"
+version = "4.4.1"
+dependencies = [
+ "oxa-ir",
+ "oxa-modelmap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "oxa-chatcompletions"
+version = "4.4.1"
+dependencies = [
+ "oxa-ir",
+ "oxa-modelmap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "oxa-guard"
 version = "0.1.0-rc.1"
 dependencies = [
@@ -871,6 +891,12 @@ dependencies = [
  "humantime",
  "humantime-serde",
  "insta",
+ "oxa-anthropic",
+ "oxa-chatcompletions",
+ "oxa-ir",
+ "oxa-modelmap",
+ "oxa-responses",
+ "oxa-sse",
  "prometheus-client",
  "reqwest",
  "rustls",
@@ -878,11 +904,38 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tokio-stream",
  "toml",
  "tracing",
  "tracing-subscriber",
  "url",
 ]
+
+[[package]]
+name = "oxa-ir"
+version = "4.4.1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "oxa-modelmap"
+version = "4.4.1"
+
+[[package]]
+name = "oxa-responses"
+version = "4.4.1"
+dependencies = [
+ "oxa-ir",
+ "oxa-modelmap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "oxa-sse"
+version = "4.4.1"
 
 [[package]]
 name = "parking_lot"
@@ -1492,6 +1545,18 @@ checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
  "tokio",
+]
+
+[[package]]
+name = "tokio-stream"
+version = "0.1.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
+dependencies = [
+ "futures-core",
+ "pin-project-lite",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
