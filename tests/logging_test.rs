@@ -21,7 +21,10 @@ fn log_files(dir: &Path) -> Vec<PathBuf> {
         .unwrap()
         .filter_map(|entry| entry.ok())
         .map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "log"))
+        .filter(|path| {
+            fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+                && path.extension().is_some_and(|ext| ext == "log")
+        })
         .collect()
 }
 
@@ -48,10 +51,21 @@ fn file_logging_rotates_on_size_and_keeps_max_log_files() {
     }
     guard.flush().unwrap();
 
-    let current = dir.join("oxa-guard_rCURRENT.log");
+    let current = dir.join("oxa-guard.log");
+    let current_meta = fs::symlink_metadata(&current).unwrap();
     assert!(
-        current.exists(),
-        "current log file should exist: {current:?}"
+        current_meta.file_type().is_symlink(),
+        "current log path should be a symlink: {current:?}"
+    );
+    let target = fs::read_link(&current).unwrap();
+    let target_name = target.file_name().unwrap().to_string_lossy().to_string();
+    assert!(
+        target_name.starts_with("oxa-guard_") && target_name.ends_with(".log"),
+        "unexpected current log target: {target:?}"
+    );
+    assert!(
+        !target_name.contains("rCURRENT"),
+        "unexpected rCURRENT naming: {target:?}"
     );
     let current_text = fs::read_to_string(&current).unwrap();
     assert!(
@@ -70,20 +84,24 @@ fn file_logging_rotates_on_size_and_keeps_max_log_files() {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let files = log_files(&dir);
-        if files.len() == 3 {
+        if files.len() == 2 {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "expected current + 2 rotated log files, got {files:?}"
+            "expected current + 1 rotated log file, got {files:?}"
         );
         thread::sleep(Duration::from_millis(20));
     }
 
     let files = log_files(&dir);
-    assert_eq!(files.len(), 3, "{files:?}");
-    let rotated: Vec<_> = files.iter().filter(|path| *path != &current).collect();
-    assert_eq!(rotated.len(), 2, "{rotated:?}");
+    assert_eq!(files.len(), 2, "{files:?}");
+    let current_target = fs::canonicalize(&target).unwrap();
+    let rotated: Vec<_> = files
+        .iter()
+        .filter(|path| fs::canonicalize(path).unwrap() != current_target)
+        .collect();
+    assert_eq!(rotated.len(), 1, "{rotated:?}");
     for path in rotated {
         let text = fs::read_to_string(path).unwrap();
         assert!(text.contains("rotation message"), "{path:?}: {text:?}");

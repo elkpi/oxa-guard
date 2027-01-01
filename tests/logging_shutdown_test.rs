@@ -35,7 +35,7 @@ fn dropping_logging_guard_flushes_file_logs() {
     tracing::error!("flush on drop message");
     drop(guard);
 
-    let current = dir.join("oxa-guard_rCURRENT.log");
+    let current = dir.join("oxa-guard.log");
     let text = fs::read_to_string(&current).unwrap();
     assert!(
         text.contains("flush on drop message"),

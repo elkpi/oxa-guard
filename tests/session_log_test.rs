@@ -134,7 +134,7 @@ async fn request_logs_include_session_id() {
     assert_eq!(response.status(), 502);
 
     guard.flush().unwrap();
-    let current = dir.join("oxa-guard_rCURRENT.log");
+    let current = dir.join("oxa-guard.log");
     let text = fs::read_to_string(&current).unwrap();
     let lines: Vec<&str> = text.lines().collect();
 
