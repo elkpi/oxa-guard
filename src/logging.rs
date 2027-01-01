@@ -4,11 +4,28 @@ use std::path::Path;
 use anyhow::Context;
 use flexi_logger::writers::{ArcFileLogWriter, FileLogWriter, FileLogWriterHandle};
 use flexi_logger::{Age, Cleanup, Criterion, FileSpec, Naming, WriteMode};
+use tracing_subscriber::field::RecordFields;
+use tracing_subscriber::fmt::format::{DefaultFields, FormatFields, Writer};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt, registry};
 
 use crate::config::{LogRotation, LoggingConfig};
+
+/// Field formatter with its own cache type so the plain file layer does not
+/// reuse ANSI-styled span fields cached by the stdout layer.
+#[derive(Debug, Default)]
+struct PlainFields(DefaultFields);
+
+impl<'writer> FormatFields<'writer> for PlainFields {
+    fn format_fields<R: RecordFields>(
+        &self,
+        writer: Writer<'writer>,
+        fields: R,
+    ) -> std::fmt::Result {
+        self.0.format_fields(writer, fields)
+    }
+}
 
 /// Keeps the logging backend resources alive until the process exits.
 pub struct LoggingGuard {
@@ -74,6 +91,7 @@ pub fn init(logging: &LoggingConfig) -> anyhow::Result<LoggingGuard> {
                 .with(
                     fmt::layer()
                         .with_ansi(false)
+                        .fmt_fields(PlainFields::default())
                         .with_writer(move || writer.clone()),
                 )
                 .try_init()
