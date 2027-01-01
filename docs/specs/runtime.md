@@ -47,7 +47,7 @@ oxa-guard/
 | JSON | `serde`, `serde_json`（`arbitrary_precision`, `raw_value`） | 原始 JSON patch |
 | TOML | `toml` | 配置 |
 | 错误 | `thiserror`, `anyhow` | 内部错误 |
-| 日志 | `tracing`, `tracing-subscriber` | 结构化日志 |
+| 日志 | `tracing`, `tracing-subscriber`, `flexi_logger` | 结构化日志；stdout + 可选本地文件（本地时间/大小轮转、历史文件数限制） |
 | 指标 | `prometheus-client` 或 `metrics` + exporter | /metrics |
 | URL | `url` | 上游地址 |
 | 协议 | `oxa-ir`, `oxa-anthropic`, `oxa-responses`, `oxa-chatcompletions`, `oxa-sse`, `oxa-modelmap` | crates.io 发布版本（当前锁定 `=4.4.1`）；升级时显式修改版本并更新 `Cargo.lock` |
@@ -103,6 +103,7 @@ oxa-guard/
   - `oxa_guard_stream_errors_total{route}`；
   - `oxa_guard_conversion_loss_total{route,reason}`。
 - 日志字段：`request_id`、route、method、path、source/target face、model（可脱敏）、status、duration、guard、classifier_result；不记录 body。
+- 日志输出：始终写 stdout；配置 `logging.file` 时按同一 `format` 同时写入本地文件。文件按本地时区轮转（`minutely` / `hourly` / `daily`），可叠加单文件大小上限与历史文件数上限；当前文件固定为 `<basename>_rCURRENT.<ext>`，退出时 flush。详见 [configuration.md](configuration.md)。
 
 ## 8. 版本与发布
 
