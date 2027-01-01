@@ -164,6 +164,10 @@ upstream = "magpie"
 | `tool_result_max_chars` | `500` | 单条工具结果截断 |
 | `fail_closed` | `true` | 失败时是否按 `unavailable` 处理 |
 | `auth` | `inherit` | `inherit` / `none` / `config` |
+| `policy` | 内置策略 | 内联分类器 system prompt；与 `policy_file` 互斥 |
+| `policy_file` | — | 分类器 system prompt 文件；相对路径按配置文件所在目录解析；与 `policy` 互斥 |
+
+`policy` 与 `policy_file` 二选一，都不设置时使用内置策略（`DEFAULT_CLASSIFIER_POLICY`）。策略文件在启动时读取一次，修改后需要重启服务（当前无热加载）。自定义策略仍须遵守固定输出契约 `{"tool_uses":{"<id>":{"outcome":"not_flagged"|"flagged","reason":"..."}}}`，否则解析失败并按 `fail_closed` 处理。
 
 ### `[guards.<name>]`
 
@@ -182,7 +186,8 @@ upstream = "magpie"
 - 未知 `upstream` / `guard` / `classifier` 引用；
 - `action = "guard"` 但未指定 `guard`；
 - `action = "passthrough"` 但指定了 `guard`；
-- 循环引用（classifier upstream 指向本网关自身）。
+- 循环引用（classifier upstream 指向本网关自身）；
+- `policy` 与 `policy_file` 同时设置、`policy` 为空、`policy_file` 不可读或内容为空。
 
 ## 4. 环境变量
 

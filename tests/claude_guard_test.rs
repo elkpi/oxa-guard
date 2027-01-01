@@ -162,6 +162,14 @@ async fn spawn_classifier_mock(outcome: &'static str) -> SocketAddr {
 }
 
 fn config_for(main: SocketAddr, classifier: SocketAddr) -> oxa_guard::config::Config {
+    config_for_with_classifier_policy(main, classifier, "")
+}
+
+fn config_for_with_classifier_policy(
+    main: SocketAddr,
+    classifier: SocketAddr,
+    classifier_extra: &str,
+) -> oxa_guard::config::Config {
     toml::from_str(&format!(
         r#"
 [server]
@@ -178,6 +186,7 @@ upstream = "classifier"
 face = "anthropic_messages"
 model = "gpt-luna"
 timeout = "2s"
+{classifier_extra}
 
 [guards.claude_safeguards]
 classifier = "default"
@@ -192,6 +201,57 @@ upstream = "magpie"
 "#
     ))
     .unwrap()
+}
+
+fn system_text(value: &Value) -> String {
+    match value.get("system") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+async fn spawn_classifier_mock_expecting_policy(
+    outcome: &'static str,
+    expected_system: String,
+) -> SocketAddr {
+    let app = Router::new().fallback(any(move |req: axum::extract::Request| {
+        let expected_system = expected_system.clone();
+        async move {
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+            let value: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(value["model"], "gpt-luna");
+            assert_eq!(system_text(&value), expected_system);
+            let text = serde_json::to_string(&json!({
+                "tool_uses": {"toolu_1": {"outcome": outcome, "reason": "test"}}
+            }))
+            .unwrap();
+            let response = json!({
+                "id": "msg_c",
+                "type": "message",
+                "role": "assistant",
+                "model": "gpt-luna",
+                "content": [{"type": "text", "text": text}],
+                "stop_reason": "end_turn",
+                "stop_sequence": null,
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            });
+            axum::response::Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&response).unwrap()))
+                .unwrap()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    addr
 }
 
 async fn spawn_stream_main_mock() -> SocketAddr {
@@ -349,6 +409,92 @@ async fn claude_non_stream_injects_flagged_verdict() {
     assert_eq!(response.status(), 200);
     let text = response.text().await.unwrap();
     let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        value["safeguard_results"][0]["status"]["tool_uses"]["toolu_1"]["outcome"],
+        "flagged"
+    );
+}
+
+async fn spawn_gateway(config: oxa_guard::config::Config) -> SocketAddr {
+    let app = build_router(config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+async fn post_safeguards_request(addr: SocketAddr) -> Value {
+    let input = json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "messages": [{"role": "user", "content": "hi"}],
+        "safeguards": [{
+            "type": "dangerous_tool_use",
+            "classifier_context": {"v": 1, "permission_mode": "auto"}
+        }]
+    });
+    let response = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/messages"))
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&input).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test]
+async fn claude_classifier_uses_inline_policy() {
+    let main = spawn_main_mock().await;
+    let classifier =
+        spawn_classifier_mock_expecting_policy("flagged", "custom inline policy".to_string()).await;
+    let addr = spawn_gateway(config_for_with_classifier_policy(
+        main,
+        classifier,
+        r#"policy = "custom inline policy""#,
+    ))
+    .await;
+
+    let value = post_safeguards_request(addr).await;
+    assert_eq!(
+        value["safeguard_results"][0]["status"]["tool_uses"]["toolu_1"]["outcome"],
+        "flagged"
+    );
+}
+
+#[tokio::test]
+async fn claude_classifier_uses_policy_file() {
+    let dir = std::env::temp_dir().join("oxa-guard-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let policy_path = dir.join("claude-guard-policy.txt");
+    std::fs::write(&policy_path, "policy from file\n").unwrap();
+
+    let main = spawn_main_mock().await;
+    let classifier =
+        spawn_classifier_mock_expecting_policy("not_flagged", "policy from file".to_string()).await;
+    let extra = format!("policy_file = {:?}", policy_path.display().to_string());
+    let addr = spawn_gateway(config_for_with_classifier_policy(main, classifier, &extra)).await;
+
+    let value = post_safeguards_request(addr).await;
+    assert_eq!(
+        value["safeguard_results"][0]["status"]["tool_uses"]["toolu_1"]["outcome"],
+        "not_flagged"
+    );
+}
+
+#[tokio::test]
+async fn claude_classifier_defaults_to_builtin_policy() {
+    let main = spawn_main_mock().await;
+    let classifier = spawn_classifier_mock_expecting_policy(
+        "flagged",
+        oxa_guard::classifier::DEFAULT_CLASSIFIER_POLICY.to_string(),
+    )
+    .await;
+    let addr = spawn_gateway(config_for(main, classifier)).await;
+
+    let value = post_safeguards_request(addr).await;
     assert_eq!(
         value["safeguard_results"][0]["status"]["tool_uses"]["toolu_1"]["outcome"],
         "flagged"
