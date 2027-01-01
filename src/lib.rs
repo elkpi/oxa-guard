@@ -1,6 +1,7 @@
 pub mod classifier;
 pub mod config;
 pub mod guards;
+pub mod logging;
 pub mod metrics;
 pub mod pipeline;
 pub mod protocol;
