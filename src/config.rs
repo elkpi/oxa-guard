@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -174,6 +174,13 @@ pub struct ClassifierConfig {
     pub fail_closed: bool,
     #[serde(default = "default_auth")]
     pub auth: String,
+    /// Inline classifier system prompt. Mutually exclusive with `policy_file`.
+    #[serde(default)]
+    pub policy: Option<String>,
+    /// File containing the classifier system prompt. Relative paths resolve against
+    /// the configuration file directory. Mutually exclusive with `policy`.
+    #[serde(default)]
+    pub policy_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -235,9 +242,23 @@ pub enum ConfigError {
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path)?;
-        let config: Self = toml::from_str(&text)?;
+        let mut config: Self = toml::from_str(&text)?;
+        config.resolve_policy_files(path.parent());
         config.validate()?;
         Ok(config)
+    }
+
+    fn resolve_policy_files(&mut self, base_dir: Option<&Path>) {
+        let Some(base_dir) = base_dir.filter(|dir| !dir.as_os_str().is_empty()) else {
+            return;
+        };
+        for classifier in self.classifiers.values_mut() {
+            if let Some(policy_file) = &classifier.policy_file
+                && policy_file.is_relative()
+            {
+                classifier.policy_file = Some(base_dir.join(policy_file));
+            }
+        }
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -301,12 +322,39 @@ impl Config {
             )));
         }
 
-        for classifier in self.classifiers.values() {
+        for (name, classifier) in &self.classifiers {
             if !self.upstreams.contains_key(&classifier.upstream) {
                 return Err(ConfigError::Validation(format!(
-                    "classifier references unknown upstream {}",
+                    "classifier {name} references unknown upstream {}",
                     classifier.upstream
                 )));
+            }
+            match (&classifier.policy, &classifier.policy_file) {
+                (Some(_), Some(_)) => {
+                    return Err(ConfigError::Validation(format!(
+                        "classifier {name} sets both policy and policy_file"
+                    )));
+                }
+                (Some(policy), None) if policy.trim().is_empty() => {
+                    return Err(ConfigError::Validation(format!(
+                        "classifier {name} has an empty policy"
+                    )));
+                }
+                (None, Some(path)) => {
+                    let content = std::fs::read_to_string(path).map_err(|error| {
+                        ConfigError::Validation(format!(
+                            "classifier {name} policy_file {}: {error}",
+                            path.display()
+                        ))
+                    })?;
+                    if content.trim().is_empty() {
+                        return Err(ConfigError::Validation(format!(
+                            "classifier {name} policy_file {} is empty",
+                            path.display()
+                        )));
+                    }
+                }
+                _ => {}
             }
         }
 

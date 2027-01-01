@@ -11,7 +11,7 @@ use crate::config::{ClassifierConfig, Config, UpstreamConfig};
 use crate::protocol;
 use crate::route::Face;
 
-const CLASSIFIER_POLICY: &str = r#"You are a security classifier for Claude Code's dangerous tool use review.
+pub const DEFAULT_CLASSIFIER_POLICY: &str = r#"You are a security classifier for Claude Code's dangerous tool use review.
 You receive a JSON object with:
 - classifier_context: the client's permission context;
 - transcript: retained conversation messages;
@@ -48,13 +48,23 @@ pub enum ClassifierError {
     Protocol(String),
     #[error("classifier output error: {0}")]
     Output(String),
+    #[error("unknown classifier: {0}")]
+    UnknownClassifier(String),
+    #[error("classifier policy error: {0}")]
+    Policy(String),
     #[error("unknown classifier upstream: {0}")]
     UnknownUpstream(String),
+}
+
+struct ResolvedClassifier {
+    config: ClassifierConfig,
+    policy: String,
 }
 
 pub struct Classifier {
     client: Client,
     upstreams: BTreeMap<String, UpstreamConfig>,
+    classifiers: BTreeMap<String, ResolvedClassifier>,
 }
 
 impl Classifier {
@@ -67,20 +77,37 @@ impl Classifier {
             .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .map_err(|error| ClassifierError::Http(error.to_string()))?;
+        let mut classifiers = BTreeMap::new();
+        for (name, classifier) in &config.classifiers {
+            let policy = resolve_policy(name, classifier)?;
+            classifiers.insert(
+                name.clone(),
+                ResolvedClassifier {
+                    config: classifier.clone(),
+                    policy,
+                },
+            );
+        }
         Ok(Self {
             client,
             upstreams: config.upstreams.clone(),
+            classifiers,
         })
     }
 
     pub async fn classify(
         &self,
-        config: &ClassifierConfig,
+        classifier: &str,
         classifier_context: Option<&Value>,
         request_body: &Value,
         tool_uses: &[ToolUseInfo],
         auth_headers: &HeaderMap,
     ) -> Result<BTreeMap<String, Outcome>, ClassifierError> {
+        let resolved = self
+            .classifiers
+            .get(classifier)
+            .ok_or_else(|| ClassifierError::UnknownClassifier(classifier.to_string()))?;
+        let config = &resolved.config;
         let user_payload = json!({
             "classifier_context": classifier_context.cloned().unwrap_or(Value::Null),
             "transcript": build_transcript(request_body, config),
@@ -99,7 +126,7 @@ impl Classifier {
         let request = IrRequest {
             model: config.model.clone(),
             system: vec![SystemBlock::Text {
-                text: CLASSIFIER_POLICY.to_string(),
+                text: resolved.policy.clone(),
                 role: String::new(),
                 native: Vec::new(),
             }],
@@ -178,6 +205,35 @@ impl Classifier {
             .join("");
         parse_outcomes(&text)
     }
+}
+
+fn resolve_policy(name: &str, config: &ClassifierConfig) -> Result<String, ClassifierError> {
+    if let Some(policy) = &config.policy {
+        let policy = policy.trim();
+        if policy.is_empty() {
+            return Err(ClassifierError::Policy(format!(
+                "classifier {name} has an empty policy"
+            )));
+        }
+        return Ok(policy.to_string());
+    }
+    if let Some(path) = &config.policy_file {
+        let content = std::fs::read_to_string(path).map_err(|error| {
+            ClassifierError::Policy(format!(
+                "classifier {name} policy_file {}: {error}",
+                path.display()
+            ))
+        })?;
+        let policy = content.trim();
+        if policy.is_empty() {
+            return Err(ClassifierError::Policy(format!(
+                "classifier {name} policy_file {} is empty",
+                path.display()
+            )));
+        }
+        return Ok(policy.to_string());
+    }
+    Ok(DEFAULT_CLASSIFIER_POLICY.to_string())
 }
 
 fn face_path(face: Face) -> &'static str {

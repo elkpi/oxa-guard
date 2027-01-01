@@ -21,7 +21,8 @@
 - `upstream` / `face` / `model` / `timeout` 来自 `[classifiers.<name>]`；
 - 用 `face` 对应的编码器构造请求（默认 `anthropic_messages`）；
 - `stream = false`、`temperature = 0`；
-- system prompt：内置策略模板 + 输出 JSON schema 约束；
+- system prompt：默认使用内置策略 `DEFAULT_CLASSIFIER_POLICY`；可通过 `[classifiers.<name>]` 的 `policy`（内联）或 `policy_file`（文件）替换，二者互斥；user message 中的 `output_schema` 约束保持不变；
+  - 自定义策略仍须返回 `{"tool_uses":{"<id>":{"outcome":"not_flagged"|"flagged","reason":"..."}}}`；不匹配时解析失败，按 `fail_closed` 映射为 `unavailable`；
 - user message：JSON 对象，包含：
   - `classifier_context`（原样）；
   - `transcript`：按预算裁剪的消息列表（user/assistant/tool_result，保留角色和工具名；工具结果截断到 `tool_result_max_chars`，每条消息截断到 `entry_max_chars`）；
