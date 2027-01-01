@@ -275,7 +275,7 @@ fn logging_defaults_without_file() {
     let config = Config::load(&path).unwrap();
     assert!(config.logging.file.is_none());
     assert_eq!(config.logging.rotation, LogRotation::Daily);
-    assert_eq!(config.logging.max_file_size_bytes, None);
+    assert_eq!(config.logging.max_file_size, None);
     assert_eq!(config.logging.max_log_files, 30);
 }
 
@@ -289,7 +289,7 @@ level = "debug"
 format = "json"
 file = "/var/log/oxa-guard/oxa-guard.log"
 rotation = "hourly"
-max_file_size_bytes = 104857600
+max_file_size = "100M"
 max_log_files = 14
 "#,
         ),
@@ -302,8 +302,32 @@ max_log_files = 14
         Some(std::path::Path::new("/var/log/oxa-guard/oxa-guard.log"))
     );
     assert_eq!(config.logging.rotation, LogRotation::Hourly);
-    assert_eq!(config.logging.max_file_size_bytes, Some(104857600));
+    assert_eq!(config.logging.max_file_size, Some(100 * 1024 * 1024));
     assert_eq!(config.logging.max_log_files, 14);
+}
+
+#[test]
+fn logging_max_file_size_accepts_human_units() {
+    let cases = [
+        ("\"10M\"", 10 * 1024 * 1024),
+        ("\"1G\"", 1024 * 1024 * 1024),
+        ("\"512K\"", 512 * 1024),
+        ("\"10m\"", 10 * 1024 * 1024),
+        ("\"2MiB\"", 2 * 1024 * 1024),
+        ("\"1GB\"", 1024 * 1024 * 1024),
+        ("\"2048\"", 2048),
+        ("104857600", 104857600),
+    ];
+    for (index, (value, expected)) in cases.iter().enumerate() {
+        let path = write_tmp(
+            &format!("logging-size-{index}.toml"),
+            &config_with_logging(&format!(
+                "file = \"oxa-guard.log\"\nmax_file_size = {value}"
+            )),
+        );
+        let config = Config::load(&path).unwrap();
+        assert_eq!(config.logging.max_file_size, Some(*expected), "{value}");
+    }
 }
 
 #[test]
@@ -357,17 +381,37 @@ max_log_files = 0
 
 #[test]
 fn logging_rejects_zero_max_file_size() {
-    let path = write_tmp(
-        "logging-zero-size.toml",
-        &config_with_logging(
-            r#"
-file = "oxa-guard.log"
-max_file_size_bytes = 0
-"#,
-        ),
-    );
-    let error = Config::load(&path).unwrap_err().to_string();
-    assert!(error.contains("max_file_size_bytes"), "{error}");
+    for (index, value) in ["0", "\"0M\""].iter().enumerate() {
+        let path = write_tmp(
+            &format!("logging-zero-size-{index}.toml"),
+            &config_with_logging(&format!(
+                "file = \"oxa-guard.log\"\nmax_file_size = {value}"
+            )),
+        );
+        let error = Config::load(&path).unwrap_err().to_string();
+        assert!(error.contains("max_file_size"), "{value}: {error}");
+    }
+}
+
+#[test]
+fn logging_rejects_invalid_max_file_size() {
+    let cases = [
+        "\"10X\"",
+        "\"\"",
+        "\"-1M\"",
+        "\"1.5G\"",
+        "\"18446744073709551615K\"",
+    ];
+    for (index, value) in cases.iter().enumerate() {
+        let path = write_tmp(
+            &format!("logging-bad-size-{index}.toml"),
+            &config_with_logging(&format!(
+                "file = \"oxa-guard.log\"\nmax_file_size = {value}"
+            )),
+        );
+        let error = Config::load(&path).unwrap_err().to_string();
+        assert!(error.contains("max_file_size"), "{value}: {error}");
+    }
 }
 
 #[test]

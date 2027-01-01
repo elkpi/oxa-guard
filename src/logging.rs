@@ -136,7 +136,7 @@ fn rotation_criterion(logging: &LoggingConfig) -> Criterion {
         LogRotation::Hourly => Age::Hour,
         LogRotation::Daily => Age::Day,
     };
-    match logging.max_file_size_bytes {
+    match logging.max_file_size {
         Some(max_size) => Criterion::AgeOrSize(age, max_size),
         None => Criterion::Age(age),
     }
@@ -146,10 +146,10 @@ fn rotation_criterion(logging: &LoggingConfig) -> Criterion {
 mod tests {
     use super::*;
 
-    fn criterion(rotation: LogRotation, max_file_size_bytes: Option<u64>) -> String {
+    fn criterion(rotation: LogRotation, max_file_size: Option<u64>) -> String {
         let logging = LoggingConfig {
             rotation,
-            max_file_size_bytes,
+            max_file_size,
             ..LoggingConfig::default()
         };
         format!("{:?}", rotation_criterion(&logging))
