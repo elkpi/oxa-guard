@@ -69,6 +69,7 @@ impl RouteMatcher {
                 || !route.match_.system_prefix.is_empty()
                 || route.model.is_some()
                 || route.target != TargetFace::Same
+                || route.action == Action::Guard
         })
     }
 
