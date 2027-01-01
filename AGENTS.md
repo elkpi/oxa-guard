@@ -10,7 +10,6 @@
 ## 先读
 
 - [docs/specs/README.md](docs/specs/README.md)：规范索引（**唯一规范来源**）。
-- [HANDOFF.md](HANDOFF.md)：历史交接背景；与 `docs/specs/` 冲突时以规范为准。
 
 ## 工作约定
 
@@ -26,7 +25,6 @@
 - `docs/specs/README.md` 是规范索引；新增/修改模块必须同步更新索引。
 - **实施计划（plan）不记录到仓库**：计划只作为会话临时工件，放在仓库外（如 `/tmp/oxa-guard/plans/`）或仅在对话中维护；不得提交到 `docs/`、`.claude/` 或其他仓库路径。任务完成后清理。
 - `CLAUDE.md` 只引用 `AGENTS.md`；项目规范统一在 `AGENTS.md` 维护。
-- `HANDOFF.md` 仅保留历史背景，不作为规范来源。
 
 ## 版本与发布
 
@@ -42,7 +40,6 @@
 oxa-guard/
 ├── AGENTS.md              # 项目规范（本文件）
 ├── CLAUDE.md              # 仅 @AGENTS.md
-├── HANDOFF.md             # 历史交接背景
 ├── docs/
 │   ├── specs/             # 规范，按模块拆分
 │   └── captures/          # M0 脱敏抓包记录
