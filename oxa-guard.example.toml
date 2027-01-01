@@ -1,0 +1,24 @@
+[server]
+listen = "127.0.0.1:3426"
+
+[logging]
+level = "info"
+format = "text"
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+# M1 只实现 passthrough；guard 路由在 M2+ 接入。
+[[routes]]
+name = "models"
+priority = 10
+match = { path_prefix = "/v1/models" }
+action = "passthrough"
+upstream = "magpie"
+
+[[routes]]
+name = "catch-all"
+priority = 999
+match = { path_prefix = "/" }
+action = "passthrough"
+upstream = "magpie"
