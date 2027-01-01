@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::classifier::{Classifier, ClassifierError, Outcome, ToolUseInfo, build_verdict};
-use crate::config::{ClassifierConfig, Config};
+use crate::config::Config;
 use crate::guards;
 use crate::guards::claude_safeguards::{self, ToolUseCollector};
 use crate::metrics::Metrics;
@@ -35,7 +35,7 @@ struct AppState {
 }
 
 struct ClaudeGuardContext {
-    classifier_config: ClassifierConfig,
+    classifier: String,
     classifier_context: Option<serde_json::Value>,
     request_body: serde_json::Value,
     auth_headers: HeaderMap,
@@ -204,7 +204,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
                 match claude_safeguards::extract_safeguards(&request_bytes) {
                     Ok(Some(info)) => {
                         let Some(classifier_config) =
-                            state.config.classifiers.get(&config.classifier).cloned()
+                            state.config.classifiers.get(&config.classifier)
                         else {
                             state.metrics.errors_total.inc();
                             return error_response(
@@ -222,16 +222,11 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
                             );
                         };
                         claude_guard = Some(ClaudeGuardContext {
-                            classifier_config,
+                            classifier: config.classifier.clone(),
                             classifier_context: info.classifier_context,
                             request_body,
                             auth_headers: parts.headers.clone(),
-                            fail_closed: state
-                                .config
-                                .classifiers
-                                .get(&config.classifier)
-                                .map(|classifier| classifier.fail_closed)
-                                .unwrap_or(true),
+                            fail_closed: classifier_config.fail_closed,
                         });
                         if config.strip_safeguards {
                             match claude_safeguards::strip_safeguards(&request_bytes) {
@@ -541,7 +536,7 @@ async fn classify_tools(
 ) -> Result<std::collections::BTreeMap<String, Outcome>, ClassifierError> {
     classifier
         .classify(
-            &guard.classifier_config,
+            &guard.classifier,
             guard.classifier_context.as_ref(),
             &guard.request_body,
             tool_uses,

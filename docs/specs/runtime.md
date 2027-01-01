@@ -61,7 +61,8 @@ oxa-guard/
 - release：`lto = true`、`codegen-units = 1`、`strip = true`；
 - 静态构建：`rustup target add aarch64-unknown-linux-musl` + `musl-tools`，或 `cargo-zigbuild`；
 - TLS 只用 rustls，不引入 `native-tls` / `openssl`；
-- musl 下 DNS：下游用 IP 时无问题；用主机名时考虑 `hickory-resolver`。
+- musl 下 DNS：下游用 IP 时无问题；用主机名时考虑 `hickory-resolver`；
+- CI（`.github/workflows/ci.yml`）：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --locked`、`aarch64-unknown-linux-musl` 静态构建；由于当前使用路径依赖 `../oxa/rust/crates/*`，CI 会把 `elkpi/oxa-protocol` 检出到工作区旁的 `oxa/` 目录，并固定到已验证的提交（`OXA_PROTOCOL_REF`）；升级 oxa 时同步更新该提交。
 
 ## 4. 错误处理
 
