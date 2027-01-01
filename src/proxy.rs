@@ -56,6 +56,21 @@ impl Proxy {
         req: Request<Body>,
         route: &RouteConfig,
     ) -> Result<axum::response::Response, ProxyError> {
+        let upstream = self.forward_upstream(req, route).await?;
+        let status = upstream.status();
+        let headers = filter_response_headers(upstream.headers());
+        let stream = upstream.bytes_stream();
+        let mut response = axum::response::Response::new(Body::from_stream(stream));
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        Ok(response)
+    }
+
+    pub async fn forward_upstream(
+        &self,
+        req: Request<Body>,
+        route: &RouteConfig,
+    ) -> Result<reqwest::Response, ProxyError> {
         let base = self
             .upstreams
             .get(&route.upstream)
@@ -74,15 +89,7 @@ impl Proxy {
             builder = builder.header(name, value);
         }
         let body = reqwest::Body::wrap_stream(body.into_data_stream());
-        let upstream = builder.body(body).send().await?;
-
-        let status = upstream.status();
-        let headers = filter_response_headers(upstream.headers());
-        let stream = upstream.bytes_stream();
-        let mut response = axum::response::Response::new(Body::from_stream(stream));
-        *response.status_mut() = status;
-        *response.headers_mut() = headers;
-        Ok(response)
+        Ok(builder.body(body).send().await?)
     }
 }
 
@@ -90,7 +97,7 @@ fn filter_request_headers(headers: &HeaderMap) -> HeaderMap {
     filter_headers(headers, true)
 }
 
-fn filter_response_headers(headers: &HeaderMap) -> HeaderMap {
+pub(crate) fn filter_response_headers(headers: &HeaderMap) -> HeaderMap {
     filter_headers(headers, false)
 }
 
