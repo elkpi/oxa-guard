@@ -1,0 +1,55 @@
+# 测试与 M0 抓包
+
+## 1. 单元测试
+
+- route 匹配：path/model/system_prefix/header、priority、首个命中。
+- `wire.rs`：JSON patch 保留未知字段与数字原文（`arbitrary_precision`）。
+- `sse.rs`：多行 data、注释、CRLF、半包/粘包、最后一个 `message_delta` 扣帧。
+- Claude verdict 映射：evaluated/flagged/unavailable、缺失 id、非法 JSON。
+- dsh / Codex 改写：三种 face 的 model/reasoning 字段位置。
+- 配置校验：未知字段、重复 route、未知引用。
+
+## 2. 夹具与快照
+
+- `tests/fixtures/claude_safeguards/`：脱敏的请求、非流式响应、流式 SSE。
+- `tests/fixtures/dsh_review/`：chat / responses / messages 三种 review 请求。
+- `tests/fixtures/codex_review/`：Responses review 请求与响应。
+- 用 `insta` 快照断言 output frame 序列。
+
+## 3. 集成测试
+
+- `tests/e2e_mock.rs`：本地启动 mock upstream（axum），模拟：
+  - 正常流式 / 非流式；
+  - 分类器超时、返回非法 JSON、返回部分 tool_use；
+  - SSE 中断、上游 5xx。
+- 断言：header/query 透传、未知 body 字段保留、SSE 顺序、注入位置、fail-closed。
+
+## 4. 真实 agent 验证
+
+- Claude Code（2.1.346 或当前版本）：sandbox HOME/XDG，`ANTHROPIC_BASE_URL` 指向网关；验证 notice 消失、危险工具被 flag、正常工具放行、分类器超时被拒。
+- Codex（0.177.3）：sandbox HOME，`model_provider` 指向网关；验证 reviewer 请求 model/effort 被改写、Codex 接受响应。
+- dsh：安装官方 auto-review，headless `--permission-mode auto --approval-policy never`；验证 review 请求 model 被改写、decision 正常解析。
+
+## 5. 兼容性回归
+
+- oxa 的 golden vectors 作为 dev-dependency 或子模块；每次升级 oxa 跑 `cargo test`。
+- 用同一组夹具对三个 face 做 round-trip 转换，检查 loss 列表与关键字段。
+
+## 6. M0 抓包清单（实现前必须完成）
+
+M0 的目标是**确认协议细节**，不是写大量代码。
+
+| 抓包 | 方法 | 需要确认 |
+|---|---|---|
+| Claude Code safeguards 请求 | `ANTHROPIC_BASE_URL` 指向本地 capture server，触发一次危险工具调用 | `safeguards` 完整结构、`classifier_context` 字段、beta header、请求是否流式 |
+| Claude Code 主响应 | 同上，记录非流式 + 流式 | `message_delta` 与 `message_stop` 顺序、`safeguard_results` 注入后 Claude Code 是否接受 |
+| Codex reviewer 请求 | `model_provider.base_url` 指向 capture server，触发 approval review | `model` 是否确为 `codex-auto-review`、`reasoning.effort`、`input` 结构、是否有其他可识别 header |
+| Codex reviewer 响应 | mock upstream 返回不同 `model` 值 | Codex 是否校验响应 model；决定 `restore_response_model` 默认值 |
+| dsh auto-review（chat） | dsh provider baseURL 指向 capture server，启用官方 auto-review | `REVIEW_POLICY` 实际字节、system 位置、消息结构、是否流式 |
+| dsh auto-review（responses / messages） | 同上切换 provider 协议 | 三种 wire 的 system 字段位置、reasoning 字段 |
+| models 目录 | 分别请求 magpie `/v1/models` 与 Codex `8317/v1/models` | 响应 schema、认证要求、UA 差异、context window 字段 |
+| Claude Code models 请求 | capture server 记录 `/v1/models` | Claude Code 是否调用、期望的响应 schema、是否需要 context window |
+
+抓包记录放在 `docs/captures/`，必须脱敏：不保留 Authorization、Cookie、完整 cwd/home、token、密钥、用户路径。抓包只用于设计确认，不进入生产配置。
+
+**M0 通过条件**：以上 8 项至少完成 6 项，且 Claude / Codex / dsh 的识别字段有实测依据；否则不进入 M1 大规模实现。
