@@ -7,7 +7,7 @@
 - `sse.rs`：多行 data、注释、CRLF、半包/粘包、最后一个 `message_delta` 扣帧。
 - Claude verdict 映射：evaluated/flagged/unavailable、缺失 id、非法 JSON。
 - dsh / Codex 改写：三种 face 的 model/reasoning 字段位置。
-- 配置校验：未知字段、重复 route、未知引用、`policy` / `policy_file` 互斥与文件读取。
+- 配置校验：未知字段、重复 route、未知引用、`policy` / `policy_file` 互斥与文件读取；`logging` 轮转字段、相对路径解析与零值校验。
 
 ## 2. 夹具与快照
 
@@ -23,6 +23,7 @@
   - 分类器超时、返回非法 JSON、返回部分 tool_use；
   - SSE 中断、上游 5xx。
 - 断言：header/query 透传、未知 body 字段保留、SSE 顺序、注入位置、fail-closed。
+- `tests/logging_*_test.rs`：文件日志按大小轮转、历史文件数清理、JSON 行、退出时 flush。
 
 ## 4. 真实 agent 验证
 
