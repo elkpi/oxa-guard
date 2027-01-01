@@ -5,7 +5,8 @@ use axum::{Router, body::Body, routing::any};
 use http::HeaderMap;
 use http_body_util::BodyExt;
 use oxa_guard::guards::claude_safeguards::{
-    extract_safeguards, inject_non_stream, inject_stream_delta, strip_beta_header, strip_safeguards,
+    extract_safeguards, extract_session_id, inject_non_stream, inject_stream_delta,
+    strip_beta_header, strip_safeguards,
 };
 use oxa_guard::server::build_router;
 use serde_json::{Value, json};
@@ -718,4 +719,40 @@ upstream = "magpie"
         header_str(&headers, "authorization"),
         Some("Bearer configured")
     );
+}
+
+#[test]
+fn extracts_session_id_from_headers_and_metadata_fallback() {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-claude-code-session-id", "native".parse().unwrap());
+    headers.insert("x-magpie-session", "magpie".parse().unwrap());
+    assert_eq!(
+        extract_session_id(&headers, None).as_deref(),
+        Some("magpie")
+    );
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-session-id", "header-session".parse().unwrap());
+    let body = json!({"metadata": {"user_id": "{\"session_id\":\"body-session\"}"}});
+    assert_eq!(
+        extract_session_id(&headers, Some(&body)).as_deref(),
+        Some("header-session")
+    );
+
+    let headers = HeaderMap::new();
+    let body = json!({"metadata": {"user_id": "{\"session_id\":\"json-session\"}"}});
+    assert_eq!(
+        extract_session_id(&headers, Some(&body)).as_deref(),
+        Some("json-session")
+    );
+
+    let body = json!({"metadata": {"user_id": "user_x_account_a_session_legacy-session"}});
+    assert_eq!(
+        extract_session_id(&headers, Some(&body)).as_deref(),
+        Some("legacy-session")
+    );
+
+    let body = json!({"metadata": {"user_id": "{\"session_id\":\"bad\\nsession\"}"}});
+    assert_eq!(extract_session_id(&headers, Some(&body)), None);
+    assert_eq!(extract_session_id(&HeaderMap::new(), None), None);
 }

@@ -12,6 +12,7 @@ use http::{HeaderMap, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::json;
 use tokio_stream::wrappers::ReceiverStream;
+use tracing::Instrument;
 
 use crate::classifier::{Classifier, ClassifierError, Outcome, ToolUseInfo, build_verdict};
 use crate::config::Config;
@@ -98,7 +99,6 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
     let mut body = Some(body);
     let mut body_bytes: Option<Bytes> = None;
     let mut json_body = None;
-    let mut claude_guard: Option<ClaudeGuardContext> = None;
 
     if state.matcher.needs_body() && is_llm_path(&path) {
         let taken = body.take().expect("body is present");
@@ -128,209 +128,243 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
         state.metrics.errors_total.inc();
         return error_response(StatusCode::NOT_FOUND, "no route matched");
     };
+    let route = route.clone();
 
-    let source_face = infer_face(&path);
-    let mut original_model: Option<String> = None;
-    let mut restore_response_model = false;
+    let session_id = claude_safeguards::extract_session_id(&parts.headers, json_body.as_ref());
+    let session_id = session_id.as_deref().unwrap_or("-");
+    // Use ERROR so the span stays enabled when the filter is set to warn/error
+    // and request-scoped warnings still carry the session id.
+    let request_span = tracing::error_span!(
+        "request",
+        session_id = %session_id,
+        route = %route.name,
+        method = %parts.method,
+        path = %path,
+    );
 
-    if route.action == Action::Guard {
-        let Some(face) = source_face else {
-            state.metrics.errors_total.inc();
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "guard requires a known protocol path",
-            );
-        };
-        let Some(bytes) = body_bytes.as_ref() else {
-            state.metrics.errors_total.inc();
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "request body is required for guard",
-            );
-        };
+    let started = std::time::Instant::now();
+    let response = async move {
+        let source_face = infer_face(&path);
+        let mut original_model: Option<String> = None;
+        let mut restore_response_model = false;
+        let mut claude_guard: Option<ClaudeGuardContext> = None;
 
-        match route.guard.as_deref() {
-            Some("dsh_review") => {
-                let Some(config) = state.config.guards.dsh_review.as_ref() else {
-                    state.metrics.errors_total.inc();
-                    return error_response(StatusCode::BAD_GATEWAY, "missing dsh_review config");
-                };
-                match guards::dsh_review::rewrite(config, face, bytes) {
-                    Ok(rewrite) => {
-                        original_model = rewrite.original_model;
-                        restore_response_model = rewrite.restore_response_model;
-                        body_bytes = Some(Bytes::from(rewrite.body));
-                    }
-                    Err(error) if config.on_error == "passthrough" => {
-                        tracing::warn!(%error, route = %route.name, "dsh_review rewrite failed; passing through");
-                    }
-                    Err(error) => {
+        if route.action == Action::Guard {
+            let Some(face) = source_face else {
+                state.metrics.errors_total.inc();
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "guard requires a known protocol path",
+                );
+            };
+            let Some(bytes) = body_bytes.as_ref() else {
+                state.metrics.errors_total.inc();
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "request body is required for guard",
+                );
+            };
+
+            match route.guard.as_deref() {
+                Some("dsh_review") => {
+                    let Some(config) = state.config.guards.dsh_review.as_ref() else {
                         state.metrics.errors_total.inc();
-                        tracing::warn!(%error, route = %route.name, "dsh_review rewrite failed");
-                        return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+                        return error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "missing dsh_review config",
+                        );
+                    };
+                    match guards::dsh_review::rewrite(config, face, bytes) {
+                        Ok(rewrite) => {
+                            original_model = rewrite.original_model;
+                            restore_response_model = rewrite.restore_response_model;
+                            body_bytes = Some(Bytes::from(rewrite.body));
+                        }
+                        Err(error) if config.on_error == "passthrough" => {
+                            tracing::warn!(%error, route = %route.name, "dsh_review rewrite failed; passing through");
+                        }
+                        Err(error) => {
+                            state.metrics.errors_total.inc();
+                            tracing::warn!(%error, route = %route.name, "dsh_review rewrite failed");
+                            return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+                        }
                     }
                 }
-            }
-            Some("codex_review") => {
-                let Some(config) = state.config.guards.codex_review.as_ref() else {
-                    state.metrics.errors_total.inc();
-                    return error_response(StatusCode::BAD_GATEWAY, "missing codex_review config");
-                };
-                match guards::codex_review::rewrite(config, face, bytes) {
-                    Ok(rewrite) => {
-                        original_model = rewrite.original_model;
-                        restore_response_model = rewrite.restore_response_model;
-                        body_bytes = Some(Bytes::from(rewrite.body));
-                    }
-                    Err(error) if config.on_error == "passthrough" => {
-                        tracing::warn!(%error, route = %route.name, "codex_review rewrite failed; passing through");
-                    }
-                    Err(error) => {
+                Some("codex_review") => {
+                    let Some(config) = state.config.guards.codex_review.as_ref() else {
                         state.metrics.errors_total.inc();
-                        tracing::warn!(%error, route = %route.name, "codex_review rewrite failed");
-                        return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+                        return error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "missing codex_review config",
+                        );
+                    };
+                    match guards::codex_review::rewrite(config, face, bytes) {
+                        Ok(rewrite) => {
+                            original_model = rewrite.original_model;
+                            restore_response_model = rewrite.restore_response_model;
+                            body_bytes = Some(Bytes::from(rewrite.body));
+                        }
+                        Err(error) if config.on_error == "passthrough" => {
+                            tracing::warn!(%error, route = %route.name, "codex_review rewrite failed; passing through");
+                        }
+                        Err(error) => {
+                            state.metrics.errors_total.inc();
+                            tracing::warn!(%error, route = %route.name, "codex_review rewrite failed");
+                            return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+                        }
                     }
                 }
-            }
-            Some("claude_safeguards") => {
-                let Some(config) = state.config.guards.claude_safeguards.as_ref() else {
-                    state.metrics.errors_total.inc();
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        "missing claude_safeguards config",
-                    );
-                };
-                let request_bytes = bytes.clone();
-                match claude_safeguards::extract_safeguards(&request_bytes) {
-                    Ok(Some(info)) => {
-                        let Some(classifier_config) =
-                            state.config.classifiers.get(&config.classifier)
-                        else {
-                            state.metrics.errors_total.inc();
-                            return error_response(
-                                StatusCode::BAD_GATEWAY,
-                                "missing classifier config",
-                            );
-                        };
-                        let Ok(request_body) =
-                            serde_json::from_slice::<serde_json::Value>(&request_bytes)
-                        else {
-                            state.metrics.errors_total.inc();
-                            return error_response(
-                                StatusCode::BAD_REQUEST,
-                                "invalid JSON request body",
-                            );
-                        };
-                        claude_guard = Some(ClaudeGuardContext {
-                            classifier: config.classifier.clone(),
-                            classifier_context: info.classifier_context,
-                            request_body,
-                            auth_headers: parts.headers.clone(),
-                            fail_closed: classifier_config.fail_closed,
-                        });
-                        if config.strip_safeguards {
-                            match claude_safeguards::strip_safeguards(&request_bytes) {
-                                Ok(stripped) => body_bytes = Some(Bytes::from(stripped)),
-                                Err(error) => {
-                                    state.metrics.errors_total.inc();
-                                    tracing::warn!(%error, route = %route.name, "strip safeguards failed");
-                                    return error_response(
-                                        StatusCode::BAD_REQUEST,
-                                        &error.to_string(),
-                                    );
+                Some("claude_safeguards") => {
+                    let Some(config) = state.config.guards.claude_safeguards.as_ref() else {
+                        state.metrics.errors_total.inc();
+                        return error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "missing claude_safeguards config",
+                        );
+                    };
+                    let request_bytes = bytes.clone();
+                    match claude_safeguards::extract_safeguards(&request_bytes) {
+                        Ok(Some(info)) => {
+                            let Some(classifier_config) =
+                                state.config.classifiers.get(&config.classifier)
+                            else {
+                                state.metrics.errors_total.inc();
+                                return error_response(
+                                    StatusCode::BAD_GATEWAY,
+                                    "missing classifier config",
+                                );
+                            };
+                            let Ok(request_body) =
+                                serde_json::from_slice::<serde_json::Value>(&request_bytes)
+                            else {
+                                state.metrics.errors_total.inc();
+                                return error_response(
+                                    StatusCode::BAD_REQUEST,
+                                    "invalid JSON request body",
+                                );
+                            };
+                            claude_guard = Some(ClaudeGuardContext {
+                                classifier: config.classifier.clone(),
+                                classifier_context: info.classifier_context,
+                                request_body,
+                                auth_headers: parts.headers.clone(),
+                                fail_closed: classifier_config.fail_closed,
+                            });
+                            if config.strip_safeguards {
+                                match claude_safeguards::strip_safeguards(&request_bytes) {
+                                    Ok(stripped) => body_bytes = Some(Bytes::from(stripped)),
+                                    Err(error) => {
+                                        state.metrics.errors_total.inc();
+                                        tracing::warn!(%error, route = %route.name, "strip safeguards failed");
+                                        return error_response(
+                                            StatusCode::BAD_REQUEST,
+                                            &error.to_string(),
+                                        );
+                                    }
                                 }
                             }
+                            if config.strip_beta_header {
+                                claude_safeguards::strip_beta_header(&mut parts.headers);
+                            }
                         }
-                        if config.strip_beta_header {
-                            claude_safeguards::strip_beta_header(&mut parts.headers);
+                        Ok(None) => {
+                            // Ordinary Messages request without safeguards: passthrough.
                         }
-                    }
-                    Ok(None) => {
-                        // Ordinary Messages request without safeguards: passthrough.
-                    }
-                    Err(error) => {
-                        state.metrics.errors_total.inc();
-                        tracing::warn!(%error, route = %route.name, "parse safeguards failed");
-                        return error_response(StatusCode::BAD_REQUEST, &error.to_string());
+                        Err(error) => {
+                            state.metrics.errors_total.inc();
+                            tracing::warn!(%error, route = %route.name, "parse safeguards failed");
+                            return error_response(StatusCode::BAD_REQUEST, &error.to_string());
+                        }
                     }
                 }
-            }
-            _ => {
-                state.metrics.errors_total.inc();
-                return error_response(StatusCode::BAD_GATEWAY, "unknown guard");
+                _ => {
+                    state.metrics.errors_total.inc();
+                    return error_response(StatusCode::BAD_GATEWAY, "unknown guard");
+                }
             }
         }
-    }
 
-    let plan = source_face.map(|source| RoutePlan::new(route, source));
-    let cross_face = plan.as_ref().is_some_and(|plan| plan.source != plan.target);
+        let plan = source_face.map(|source| RoutePlan::new(&route, source));
+        let cross_face = plan.as_ref().is_some_and(|plan| plan.source != plan.target);
 
-    let mut outbound_body = body_bytes;
-    if let Some(plan) = &plan
-        && plan.needs_request_transform()
-    {
-        let Some(bytes) = outbound_body.as_ref() else {
-            state.metrics.errors_total.inc();
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "request body is required for protocol conversion",
-            );
+        let mut outbound_body = body_bytes;
+        if let Some(plan) = &plan
+            && plan.needs_request_transform()
+        {
+            let Some(bytes) = outbound_body.as_ref() else {
+                state.metrics.errors_total.inc();
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "request body is required for protocol conversion",
+                );
+            };
+            match pipeline::transform_request(plan, bytes) {
+                Ok(transformed) => outbound_body = Some(Bytes::from(transformed)),
+                Err(error) => {
+                    state.metrics.errors_total.inc();
+                    tracing::warn!(%error, route = %route.name, "request transform failed");
+                    return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+                }
+            }
+        }
+
+        let req = if let Some(bytes) = outbound_body {
+            Request::from_parts(parts, Body::from(bytes))
+        } else {
+            Request::from_parts(parts, body.expect("body is present"))
         };
-        match pipeline::transform_request(plan, bytes) {
-            Ok(transformed) => outbound_body = Some(Bytes::from(transformed)),
-            Err(error) => {
-                state.metrics.errors_total.inc();
-                tracing::warn!(%error, route = %route.name, "request transform failed");
-                return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
-            }
-        }
-    }
 
-    let req = if let Some(bytes) = outbound_body {
-        Request::from_parts(parts, Body::from(bytes))
-    } else {
-        Request::from_parts(parts, body.expect("body is present"))
-    };
-
-    let response = if cross_face {
-        let plan = plan.as_ref().expect("cross-face plan exists");
-        let upstream = match state.proxy.forward_upstream(req, route).await {
-            Ok(response) => response,
-            Err(error) => {
-                state.metrics.errors_total.inc();
-                tracing::warn!(%error, route = %route.name, "upstream request failed");
-                return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+        let response = if cross_face {
+            let plan = plan.as_ref().expect("cross-face plan exists");
+            let upstream = match state.proxy.forward_upstream(req, &route).await {
+                Ok(response) => response,
+                Err(error) => {
+                    state.metrics.errors_total.inc();
+                    tracing::warn!(%error, route = %route.name, "upstream request failed");
+                    return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+                }
+            };
+            convert_upstream_response(upstream, plan, state.metrics.clone()).await
+        } else {
+            match state.proxy.forward(req, &route).await {
+                Ok(response) => response,
+                Err(error) => {
+                    state.metrics.errors_total.inc();
+                    tracing::warn!(%error, route = %route.name, "upstream request failed");
+                    return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+                }
             }
         };
-        convert_upstream_response(upstream, plan, state.metrics.clone()).await
-    } else {
-        match state.proxy.forward(req, route).await {
-            Ok(response) => response,
-            Err(error) => {
-                state.metrics.errors_total.inc();
-                tracing::warn!(%error, route = %route.name, "upstream request failed");
-                return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
-            }
-        }
-    };
 
-    let response = if restore_response_model
-        && let (Some(model), Some(face)) = (original_model, source_face)
-    {
-        restore_response_model_stream(response, face, &model, state.metrics.clone()).await
-    } else {
+        let response = if restore_response_model
+            && let (Some(model), Some(face)) = (original_model, source_face)
+        {
+            restore_response_model_stream(response, face, &model, state.metrics.clone()).await
+        } else {
+            response
+        };
+
+        if let Some(guard) = claude_guard {
+            return apply_claude_guard(
+                response,
+                guard,
+                state.classifier.clone(),
+                state.metrics.clone(),
+            )
+            .await;
+        }
+
         response
-    };
-
-    if let Some(guard) = claude_guard {
-        return apply_claude_guard(
-            response,
-            guard,
-            state.classifier.clone(),
-            state.metrics.clone(),
-        )
-        .await;
     }
+    .instrument(request_span.clone())
+    .await;
+
+    tracing::info!(
+        parent: &request_span,
+        status = response.status().as_u16(),
+        duration_ms = started.elapsed().as_millis() as u64,
+        "request completed"
+    );
 
     response
 }
@@ -355,96 +389,124 @@ async fn apply_claude_guard(
     if content_type.starts_with("text/event-stream") {
         let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
         let mut stream = body.into_data_stream();
-        tokio::spawn(async move {
-            let mut parser = SseParser::new();
-            let mut decoder = StreamDecoder::new(Face::AnthropicMessages);
-            let mut collector = ToolUseCollector::new();
-            let mut held: Vec<oxa_sse::Frame> = Vec::new();
-            let mut already_has_results = false;
+        tokio::spawn(
+            async move {
+                let mut parser = SseParser::new();
+                let mut decoder = StreamDecoder::new(Face::AnthropicMessages);
+                let mut collector = ToolUseCollector::new();
+                let mut held: Vec<oxa_sse::Frame> = Vec::new();
+                let mut already_has_results = false;
 
-            let process_frame = |frame: oxa_sse::Frame,
-                                 held: &mut Vec<oxa_sse::Frame>,
-                                 already_has_results: &mut bool,
-                                 decoder: &mut StreamDecoder,
-                                 collector: &mut ToolUseCollector| {
-                let event_name = sse_event_name(&frame);
-                if !frame.data.is_empty()
-                    && let Ok(text) = std::str::from_utf8(&frame.data)
-                {
-                    match decoder.feed_json(text) {
-                        Ok(events) => {
-                            for event in events {
-                                collector.feed(&event);
+                let process_frame =
+                    |frame: oxa_sse::Frame,
+                     held: &mut Vec<oxa_sse::Frame>,
+                     already_has_results: &mut bool,
+                     decoder: &mut StreamDecoder,
+                     collector: &mut ToolUseCollector| {
+                        let event_name = sse_event_name(&frame);
+                        if !frame.data.is_empty()
+                            && let Ok(text) = std::str::from_utf8(&frame.data)
+                        {
+                            match decoder.feed_json(text) {
+                                Ok(events) => {
+                                    for event in events {
+                                        collector.feed(&event);
+                                    }
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "claude stream decode failed");
+                                }
+                            }
+                        }
+                        if event_name == "message_delta" || event_name == "message_stop" {
+                            if event_name == "message_delta"
+                                && claude_safeguards::delta_has_safeguard_results(&frame.data)
+                            {
+                                *already_has_results = true;
+                            }
+                            held.push(frame);
+                            return None;
+                        }
+                        Some(encode_frame(&frame))
+                    };
+
+                while let Some(chunk) = stream.next().await {
+                    match chunk {
+                        Ok(bytes) => {
+                            for frame in parser.push(&bytes) {
+                                if let Some(encoded) = process_frame(
+                                    frame,
+                                    &mut held,
+                                    &mut already_has_results,
+                                    &mut decoder,
+                                    &mut collector,
+                                ) && sender.send(Ok(Bytes::from(encoded))).await.is_err()
+                                {
+                                    return;
+                                }
                             }
                         }
                         Err(error) => {
-                            tracing::warn!(%error, "claude stream decode failed");
+                            metrics.errors_total.inc();
+                            let _ = sender
+                                .send(Err(std::io::Error::other(error.to_string())))
+                                .await;
+                            return;
                         }
                     }
                 }
-                if event_name == "message_delta" || event_name == "message_stop" {
-                    if event_name == "message_delta"
-                        && claude_safeguards::delta_has_safeguard_results(&frame.data)
-                    {
-                        *already_has_results = true;
-                    }
-                    held.push(frame);
-                    return None;
-                }
-                Some(encode_frame(&frame))
-            };
 
-            while let Some(chunk) = stream.next().await {
-                match chunk {
-                    Ok(bytes) => {
-                        for frame in parser.push(&bytes) {
-                            if let Some(encoded) = process_frame(
-                                frame,
-                                &mut held,
-                                &mut already_has_results,
-                                &mut decoder,
-                                &mut collector,
-                            ) && sender.send(Ok(Bytes::from(encoded))).await.is_err()
-                            {
-                                return;
+                if let Some(frame) = parser.finish()
+                    && let Some(encoded) = process_frame(
+                        frame,
+                        &mut held,
+                        &mut already_has_results,
+                        &mut decoder,
+                        &mut collector,
+                    )
+                    && sender.send(Ok(Bytes::from(encoded))).await.is_err()
+                {
+                    return;
+                }
+
+                if let Ok(events) = decoder.flush() {
+                    for event in events {
+                        collector.feed(&event);
+                    }
+                }
+                let tool_uses = collector.finish();
+                let delta_index = held
+                    .iter()
+                    .rposition(|frame| sse_event_name(frame) == "message_delta");
+
+                if tool_uses.is_empty() || already_has_results || delta_index.is_none() {
+                    for frame in held {
+                        if sender
+                            .send(Ok(Bytes::from(encode_frame(&frame))))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    return;
+                }
+
+                let outcomes = classify_tools(&classifier, &guard, &tool_uses).await;
+                let verdict = verdict_from_outcomes(&tool_uses, outcomes, guard.fail_closed);
+                let delta_index = delta_index.expect("delta index exists");
+                for (index, frame) in held.into_iter().enumerate() {
+                    let frame = if index == delta_index {
+                        match claude_safeguards::inject_stream_delta(&frame.data, &verdict) {
+                            Ok(data) => oxa_sse::Frame::new(frame.event.clone(), data),
+                            Err(error) => {
+                                tracing::warn!(%error, "inject safeguard_results failed");
+                                frame
                             }
                         }
-                    }
-                    Err(error) => {
-                        metrics.errors_total.inc();
-                        let _ = sender
-                            .send(Err(std::io::Error::other(error.to_string())))
-                            .await;
-                        return;
-                    }
-                }
-            }
-
-            if let Some(frame) = parser.finish()
-                && let Some(encoded) = process_frame(
-                    frame,
-                    &mut held,
-                    &mut already_has_results,
-                    &mut decoder,
-                    &mut collector,
-                )
-                && sender.send(Ok(Bytes::from(encoded))).await.is_err()
-            {
-                return;
-            }
-
-            if let Ok(events) = decoder.flush() {
-                for event in events {
-                    collector.feed(&event);
-                }
-            }
-            let tool_uses = collector.finish();
-            let delta_index = held
-                .iter()
-                .rposition(|frame| sse_event_name(frame) == "message_delta");
-
-            if tool_uses.is_empty() || already_has_results || delta_index.is_none() {
-                for frame in held {
+                    } else {
+                        frame
+                    };
                     if sender
                         .send(Ok(Bytes::from(encode_frame(&frame))))
                         .await
@@ -453,33 +515,9 @@ async fn apply_claude_guard(
                         return;
                     }
                 }
-                return;
             }
-
-            let outcomes = classify_tools(&classifier, &guard, &tool_uses).await;
-            let verdict = verdict_from_outcomes(&tool_uses, outcomes, guard.fail_closed);
-            let delta_index = delta_index.expect("delta index exists");
-            for (index, frame) in held.into_iter().enumerate() {
-                let frame = if index == delta_index {
-                    match claude_safeguards::inject_stream_delta(&frame.data, &verdict) {
-                        Ok(data) => oxa_sse::Frame::new(frame.event.clone(), data),
-                        Err(error) => {
-                            tracing::warn!(%error, "inject safeguard_results failed");
-                            frame
-                        }
-                    }
-                } else {
-                    frame
-                };
-                if sender
-                    .send(Ok(Bytes::from(encode_frame(&frame))))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
+            .instrument(tracing::Span::current()),
+        );
         let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
         *response.status_mut() = parts.status;
         *response.headers_mut() = parts.headers;
@@ -604,33 +642,36 @@ async fn restore_response_model_stream(
         let model = model.to_string();
         let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
         let mut stream = body.into_data_stream();
-        tokio::spawn(async move {
-            let mut parser = SseParser::new();
-            while let Some(chunk) = stream.next().await {
-                match chunk {
-                    Ok(bytes) => {
-                        for frame in parser.push(&bytes) {
-                            let frame = patch_sse_frame_model(frame, face, &model);
-                            let encoded = encode_frame(&frame);
-                            if sender.send(Ok(Bytes::from(encoded))).await.is_err() {
-                                return;
+        tokio::spawn(
+            async move {
+                let mut parser = SseParser::new();
+                while let Some(chunk) = stream.next().await {
+                    match chunk {
+                        Ok(bytes) => {
+                            for frame in parser.push(&bytes) {
+                                let frame = patch_sse_frame_model(frame, face, &model);
+                                let encoded = encode_frame(&frame);
+                                if sender.send(Ok(Bytes::from(encoded))).await.is_err() {
+                                    return;
+                                }
                             }
                         }
-                    }
-                    Err(error) => {
-                        metrics.errors_total.inc();
-                        let _ = sender
-                            .send(Err(std::io::Error::other(error.to_string())))
-                            .await;
-                        return;
+                        Err(error) => {
+                            metrics.errors_total.inc();
+                            let _ = sender
+                                .send(Err(std::io::Error::other(error.to_string())))
+                                .await;
+                            return;
+                        }
                     }
                 }
+                if let Some(frame) = parser.finish() {
+                    let frame = patch_sse_frame_model(frame, face, &model);
+                    let _ = sender.send(Ok(Bytes::from(encode_frame(&frame)))).await;
+                }
             }
-            if let Some(frame) = parser.finish() {
-                let frame = patch_sse_frame_model(frame, face, &model);
-                let _ = sender.send(Ok(Bytes::from(encode_frame(&frame)))).await;
-            }
-        });
+            .instrument(tracing::Span::current()),
+        );
         let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
         *response.status_mut() = parts.status;
         *response.headers_mut() = parts.headers;
@@ -732,20 +773,50 @@ fn convert_stream_response(
     let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
     let mut stream = upstream.bytes_stream();
 
-    tokio::spawn(async move {
-        let mut decoder = StreamDecoder::new(target);
-        let mut encoder = StreamEncoder::new(source);
-        let mut parser = SseParser::new();
+    tokio::spawn(
+        async move {
+            let mut decoder = StreamDecoder::new(target);
+            let mut encoder = StreamEncoder::new(source);
+            let mut parser = SseParser::new();
 
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                Ok(bytes) => {
-                    for frame in parser.push(&bytes) {
-                        if let Err(error) =
-                            process_sse_frame(frame, &mut decoder, &mut encoder, &sender).await
-                        {
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        for frame in parser.push(&bytes) {
+                            if let Err(error) =
+                                process_sse_frame(frame, &mut decoder, &mut encoder, &sender).await
+                            {
+                                metrics.errors_total.inc();
+                                tracing::warn!(%error, "stream conversion failed");
+                                let _ = sender.send(Err(std::io::Error::other(error))).await;
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        metrics.errors_total.inc();
+                        let _ = sender
+                            .send(Err(std::io::Error::other(error.to_string())))
+                            .await;
+                        return;
+                    }
+                }
+            }
+
+            if let Some(frame) = parser.finish()
+                && let Err(error) =
+                    process_sse_frame(frame, &mut decoder, &mut encoder, &sender).await
+            {
+                metrics.errors_total.inc();
+                let _ = sender.send(Err(std::io::Error::other(error))).await;
+                return;
+            }
+
+            match decoder.flush() {
+                Ok(events) => {
+                    for event in events {
+                        if let Err(error) = emit_event(&event, &mut encoder, &sender).await {
                             metrics.errors_total.inc();
-                            tracing::warn!(%error, "stream conversion failed");
                             let _ = sender.send(Err(std::io::Error::other(error))).await;
                             return;
                         }
@@ -759,41 +830,15 @@ fn convert_stream_response(
                     return;
                 }
             }
-        }
 
-        if let Some(frame) = parser.finish()
-            && let Err(error) = process_sse_frame(frame, &mut decoder, &mut encoder, &sender).await
-        {
-            metrics.errors_total.inc();
-            let _ = sender.send(Err(std::io::Error::other(error))).await;
-            return;
-        }
-
-        match decoder.flush() {
-            Ok(events) => {
-                for event in events {
-                    if let Err(error) = emit_event(&event, &mut encoder, &sender).await {
-                        metrics.errors_total.inc();
-                        let _ = sender.send(Err(std::io::Error::other(error))).await;
-                        return;
-                    }
-                }
-            }
-            Err(error) => {
-                metrics.errors_total.inc();
+            if source == Face::OpenAiChatCompletions {
                 let _ = sender
-                    .send(Err(std::io::Error::other(error.to_string())))
+                    .send(Ok(Bytes::from_static(b"data: [DONE]\n\n")))
                     .await;
-                return;
             }
         }
-
-        if source == Face::OpenAiChatCompletions {
-            let _ = sender
-                .send(Ok(Bytes::from_static(b"data: [DONE]\n\n")))
-                .await;
-        }
-    });
+        .instrument(tracing::Span::current()),
+    );
 
     let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
     *response.status_mut() = status;

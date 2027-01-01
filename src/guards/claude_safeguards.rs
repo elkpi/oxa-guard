@@ -65,6 +65,22 @@ pub fn propagate_session(headers: &mut HeaderMap, incoming: &HeaderMap, request_
     }
 }
 
+/// Returns the request's canonical session id, preferring the same session
+/// headers as [`propagate_session`] and falling back to Claude Code's
+/// `metadata.user_id` session.
+pub fn extract_session_id(headers: &HeaderMap, request_body: Option<&Value>) -> Option<String> {
+    for name in session_header_names() {
+        if let Some(session) = headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(valid_session_id)
+        {
+            return Some(session);
+        }
+    }
+    request_body.and_then(session_from_metadata)
+}
+
 fn session_from_metadata(body: &Value) -> Option<String> {
     let user_id = body.pointer("/metadata/user_id")?.as_str()?;
     let session = metadata_user_id_session(user_id)?;
