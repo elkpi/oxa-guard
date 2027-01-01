@@ -20,10 +20,12 @@
 
 ## 4. oxa
 
-- `oxa/README.md`
-- `oxa/spec/00-scope-and-architecture.md`
-- `oxa/spec/03-model-handling.md`
-- `oxa/rust/README.md`
+`oxa` 仓库内的参考文件：
+
+- `README.md`
+- `spec/00-scope-and-architecture.md`
+- `spec/03-model-handling.md`
+- `rust/README.md`
 
 ## 5. 参考实现
 

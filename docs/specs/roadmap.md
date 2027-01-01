@@ -31,7 +31,7 @@
 2. **dsh 版本**：`REVIEW_POLICY` 文案可能随版本变化；需要锁定支持的 dsh 版本，并在配置中允许前缀列表。
 3. **Codex 响应 model 校验**：需要 M0 确认；若 Codex 不校验，`restore_response_model` 可默认 false 以减少改写。
 4. **模型目录**：v1 纯透传；是否需要 v1.1 就做受控目录（context window 修复）待定。
-5. **实际链路**：默认 magpie `127.0.0.1:3425`；Codex catalog `8317` 当前不可达；上线前确认。
+5. **实际链路**：默认下游与 Codex catalog 地址需在部署时确认；上线前确认。
 6. **隐私预算**：24k / 2k / 500 字符默认是否接受；分类器看到 transcript 的合规边界。
 7. **Gemini**：dsh 若使用 Gemini provider，v1 只透传、不识别 review；是否需要在 v1 覆盖。
 8. **部署形态**：单机 loopback vs 局域网；TLS 终止位置；systemd/launchd 还是容器。

@@ -49,7 +49,7 @@ M0 的目标是**确认协议细节**，不是写大量代码。
 | Codex reviewer 响应 | mock upstream 返回不同 `model` 值 | Codex 是否校验响应 model；决定 `restore_response_model` 默认值 |
 | dsh auto-review（chat） | dsh provider baseURL 指向 capture server，启用官方 auto-review | `REVIEW_POLICY` 实际字节、system 位置、消息结构、是否流式 |
 | dsh auto-review（responses / messages） | 同上切换 provider 协议 | 三种 wire 的 system 字段位置、reasoning 字段 |
-| models 目录 | 分别请求 magpie `/v1/models` 与 Codex `8317/v1/models` | 响应 schema、认证要求、UA 差异、context window 字段 |
+| models 目录 | 分别请求 magpie `/v1/models` 与 Codex catalog `/v1/models` | 响应 schema、认证要求、UA 差异、context window 字段 |
 | Claude Code models 请求 | capture server 记录 `/v1/models` | Claude Code 是否调用、期望的响应 schema、是否需要 context window |
 
 抓包记录放在 `docs/captures/`，必须脱敏：不保留 Authorization、Cookie、完整 cwd/home、token、密钥、用户路径。抓包只用于设计确认，不进入生产配置。
