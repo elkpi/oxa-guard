@@ -23,7 +23,7 @@
   - 分类器超时、返回非法 JSON、返回部分 tool_use；
   - SSE 中断、上游 5xx。
 - 断言：header/query 透传、未知 body 字段保留、SSE 顺序、注入位置、fail-closed。
-- `tests/logging_*_test.rs`：文件日志按大小轮转、历史文件数清理、JSON 行、退出时 flush。
+- `tests/logging_*_test.rs`：文件日志按大小轮转、按周期命名并以软链指向当前文件、文件数清理、JSON 行、退出时 flush。
 - `tests/session_log_test.rs`：请求日志携带 `session_id`（header 优先、`metadata.user_id` 兜底）、`request completed` 与请求内 warning 继承 span。
 
 ## 4. 真实 agent 验证
