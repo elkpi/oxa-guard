@@ -1,0 +1,32 @@
+# 参考资料
+
+## 1. Claude Code
+
+- https://code.claude.com/docs/en/auto-mode-classifier-billing
+- https://code.claude.com/docs/en/llm-gateway-protocol
+- https://code.claude.com/docs/en/permission-modes#server-side-classifier-review
+
+## 2. Codex
+
+- https://learn.chatgpt.com/docs/sandboxing/auto-review
+- https://learn.chatgpt.com/docs/config-file/config-reference
+- https://github.com/openai/codex/blob/main/codex-rs/core/src/guardian/reviewer_config.rs
+
+## 3. DeepSeek Harness
+
+- https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/experimental/auto-review/README.md
+- https://deepseek-harness.github.io/deepseek-harness/en/guide/providers
+- https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/deepseek-llm-api-wire-extensions.md
+
+## 4. oxa
+
+- `oxa/README.md`
+- `oxa/spec/00-scope-and-architecture.md`
+- `oxa/spec/03-model-handling.md`
+- `oxa/rust/README.md`
+
+## 5. 参考实现
+
+- https://litellm.vercel.app/docs/claude_code_auto_mode
+- https://mouse.dev/docs/guides/safeguards/
+- https://docs.continuum.lablup.ai/en/guides/claude-code-safeguards-design/

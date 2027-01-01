@@ -1,0 +1,109 @@
+# 运行时
+
+## 1. Rust 工程结构
+
+```
+oxa-guard/
+├── Cargo.toml                     # workspace
+├── rust-toolchain.toml            # 固定 stable
+├── src/
+│   ├── main.rs                    # 启动、信号、配置路径
+│   ├── config.rs                  # TOML 结构 + 校验
+│   ├── server.rs                  # axum 路由与 handler
+│   ├── proxy.rs                   # 上游请求、header/query 透传
+│   ├── route.rs                   # route 匹配
+│   ├── pipeline.rs                # 请求/响应生命周期编排
+│   ├── wire.rs                    # serde_json Value patch 工具
+│   ├── sse.rs                     # 异步 SSE frame 拆分 + oxa Frame 编码
+│   ├── models.rs                  # /v1/models 透传
+│   ├── metrics.rs                 # Prometheus 指标
+│   └── guards/
+│       ├── mod.rs                 # Guard trait / RoutePlan
+│       ├── claude_safeguards.rs
+│       ├── dsh_review.rs
+│       └── codex_review.rs
+├── tests/
+│   ├── fixtures/                  # 脱敏请求/响应/SSE
+│   ├── route_test.rs
+│   ├── sse_test.rs
+│   ├── guard_test.rs
+│   └── e2e_mock.rs
+├── docs/
+│   ├── captures/                  # M0 抓包记录（脱敏）
+│   └── specs/                     # 本文档集
+└── scripts/
+    ├── build-static.sh
+    └── e2e/
+```
+
+## 2. 依赖
+
+| 类别 | crate | 说明 |
+|---|---|---|
+| async runtime | `tokio` | rt-multi-thread / macros / signal / time |
+| HTTP server | `axum` + `hyper` | wildcard path、Stream body |
+| HTTP client | `reqwest`（`default-features = false`, `rustls-tls`, `stream`, `http2`） | 上游转发、SSE stream |
+| body | `http-body-util`, `bytes`, `futures-util`, `tokio-util` | 流式转发 |
+| JSON | `serde`, `serde_json`（`arbitrary_precision`, `raw_value`） | 原始 JSON patch |
+| TOML | `toml` | 配置 |
+| 错误 | `thiserror`, `anyhow` | 内部错误 |
+| 日志 | `tracing`, `tracing-subscriber` | 结构化日志 |
+| 指标 | `prometheus-client` 或 `metrics` + exporter | /metrics |
+| URL | `url` | 上游地址 |
+| 协议 | `oxa-ir`, `oxa-anthropic`, `oxa-responses`, `oxa-chatcompletions`, `oxa-sse`, `oxa-modelmap` | 路径依赖 `oxa crates`；发布后切 git tag/registry |
+| 测试 | `insta`, `tokio-test`, `axum` test helpers | 快照与集成测试 |
+
+具体版本在实现时锁定，不直接使用 `*` 或不受控的 latest。
+
+## 3. 构建约束
+
+- `panic = "unwind"`，每个请求包一层 `catch_unwind`；
+- release：`lto = true`、`codegen-units = 1`、`strip = true`；
+- 静态构建：`rustup target add aarch64-unknown-linux-musl` + `musl-tools`，或 `cargo-zigbuild`；
+- TLS 只用 rustls，不引入 `native-tls` / `openssl`；
+- musl 下 DNS：下游用 IP 时无问题；用主机名时考虑 `hickory-resolver`。
+
+## 4. 错误处理
+
+- 对 Anthropic Messages face：返回 Anthropic 风格 `{"type":"error","error":{"type":"...","message":"..."}}`。
+- 对 OpenAI face：返回 `{"error":{"message":"...","type":"...","code":...}}`。
+- 上游 4xx/5xx：原样透传状态码、header、body。
+- 网关自身错误：`400`（请求结构错误）、`413`（body 超限）、`502`（上游连接/转换失败）、`504`（网关内部超时，仅在非 guard 场景）。
+
+## 5. Header 透传
+
+- 透传：`Authorization`、`x-api-key`、`anthropic-beta`、`OpenAI-*`、`x-deepseek-harness-*`、`user-agent`、自定义 header、query。
+- 不转发 hop-by-hop：`Connection`、`Keep-Alive`、`Proxy-Authenticate`、`Proxy-Authorization`、`TE`、`Trailer`、`Transfer-Encoding`、`Upgrade`。
+- 重新计算 `Content-Length`；不转发原 `Host`。
+- guarded 路径：移除 `Accept-Encoding`，确保能解析 JSON/SSE；非 guarded 路径保留。
+- `anthropic-beta` 的 `dangerous-tool-use-2026-09-03` 在 `strip_beta_header = true` 时移除，其他 beta 保留。
+
+## 6. 安全与隐私
+
+- 不打印、不记录任何 API key、Bearer token、`ANTHROPIC_AUTH_TOKEN`、`Authorization`、`x-api-key`；日志中 header 值统一 `[redacted]`。
+- 分类器会看到 transcript、工具输入/输出；README 明确写出数据流与隐私边界。
+- `safeguards.classifier_context` 可能包含 cwd、home、trusted directories、git state；默认只发给配置的分类器 upstream，不写入日志。
+- 默认只监听 `127.0.0.1`；非 loopback 需要显式配置并建议前置 TLS。
+- 上游 URL 只来自配置，不接受请求中的绝对 URL，避免 SSRF。
+- 分类器请求不进入 route，防止递归和越权路由。
+
+## 7. 可观测性
+
+- `GET /healthz`：进程存活。
+- `GET /readyz`：配置已加载、upstream 可解析（不做主动探测）。
+- `GET /metrics`：Prometheus 文本。
+- 指标：
+  - `oxa_guard_requests_total{route,source_face,target_face,guard,status}`；
+  - `oxa_guard_request_duration_seconds`（histogram）；
+  - `oxa_guard_classifier_total{result,reason}`；
+  - `oxa_guard_classifier_duration_seconds`；
+  - `oxa_guard_stream_errors_total{route}`；
+  - `oxa_guard_conversion_loss_total{route,reason}`。
+- 日志字段：`request_id`、route、method、path、source/target face、model（可脱敏）、status、duration、guard、classifier_result；不记录 body。
+
+## 8. 版本与发布
+
+- 版本号遵循 SemVer 2.0.0；未正式发布前使用 `0.x.y-rc.N`。
+- 首个目标版本：`0.1.0-rc.1`。
+- RC 渠道完成构建、集成、真实 agent 验证后，才提升为 `0.1.0`；提升时不再改代码。
+- 二进制、容器镜像、Git tag 使用同一版本号：`v0.1.0-rc.1` / `v0.1.0`。
