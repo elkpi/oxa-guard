@@ -11,6 +11,7 @@ anyhow = "1"
 axum = "0.8.9"
 bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
+flexi_logger = { version = "0.32", default-features = false }
 futures-util = "0.3"
 http = "1"
 http-body-util = "0.1"
