@@ -14,12 +14,14 @@ use serde_json::json;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::config::Config;
+use crate::guards;
 use crate::metrics::Metrics;
 use crate::pipeline::{self, RoutePlan};
 use crate::protocol::{StreamDecoder, StreamEncoder};
 use crate::proxy::{Proxy, filter_response_headers};
 use crate::route::{Action, Face, RequestMeta, RouteMatcher, infer_face};
 use crate::sse::{SseParser, encode_frame};
+use crate::wire;
 
 #[derive(Clone)]
 struct AppState {
@@ -113,12 +115,85 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
         return error_response(StatusCode::NOT_FOUND, "no route matched");
     };
 
+    let source_face = infer_face(&path);
+    let mut original_model: Option<String> = None;
+    let mut restore_response_model = false;
+
     if route.action == Action::Guard {
-        state.metrics.errors_total.inc();
-        return error_response(StatusCode::NOT_IMPLEMENTED, "guard is not implemented yet");
+        let Some(face) = source_face else {
+            state.metrics.errors_total.inc();
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "guard requires a known protocol path",
+            );
+        };
+        let Some(bytes) = body_bytes.as_ref() else {
+            state.metrics.errors_total.inc();
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "request body is required for guard",
+            );
+        };
+
+        match route.guard.as_deref() {
+            Some("dsh_review") => {
+                let Some(config) = state.config.guards.dsh_review.as_ref() else {
+                    state.metrics.errors_total.inc();
+                    return error_response(StatusCode::BAD_GATEWAY, "missing dsh_review config");
+                };
+                match guards::dsh_review::rewrite(config, face, bytes) {
+                    Ok(rewrite) => {
+                        original_model = rewrite.original_model;
+                        restore_response_model = rewrite.restore_response_model;
+                        body_bytes = Some(Bytes::from(rewrite.body));
+                    }
+                    Err(error) if config.on_error == "passthrough" => {
+                        tracing::warn!(%error, route = %route.name, "dsh_review rewrite failed; passing through");
+                    }
+                    Err(error) => {
+                        state.metrics.errors_total.inc();
+                        tracing::warn!(%error, route = %route.name, "dsh_review rewrite failed");
+                        return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+                    }
+                }
+            }
+            Some("codex_review") => {
+                let Some(config) = state.config.guards.codex_review.as_ref() else {
+                    state.metrics.errors_total.inc();
+                    return error_response(StatusCode::BAD_GATEWAY, "missing codex_review config");
+                };
+                match guards::codex_review::rewrite(config, face, bytes) {
+                    Ok(rewrite) => {
+                        original_model = rewrite.original_model;
+                        restore_response_model = rewrite.restore_response_model;
+                        body_bytes = Some(Bytes::from(rewrite.body));
+                    }
+                    Err(error) if config.on_error == "passthrough" => {
+                        tracing::warn!(%error, route = %route.name, "codex_review rewrite failed; passing through");
+                    }
+                    Err(error) => {
+                        state.metrics.errors_total.inc();
+                        tracing::warn!(%error, route = %route.name, "codex_review rewrite failed");
+                        return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+                    }
+                }
+            }
+            Some("claude_safeguards") => {
+                state.metrics.errors_total.inc();
+                return error_response(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "claude_safeguards is not implemented yet",
+                );
+            }
+            _ => {
+                state.metrics.errors_total.inc();
+                return error_response(StatusCode::BAD_GATEWAY, "unknown guard");
+            }
+        }
     }
 
-    let plan = infer_face(&path).map(|source| RoutePlan::new(route, source));
+    let plan = source_face.map(|source| RoutePlan::new(route, source));
+    let cross_face = plan.as_ref().is_some_and(|plan| plan.source != plan.target);
 
     let mut outbound_body = body_bytes;
     if let Some(plan) = &plan
@@ -147,9 +222,7 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
         Request::from_parts(parts, body.expect("body is present"))
     };
 
-    let cross_face = plan.as_ref().is_some_and(|plan| plan.source != plan.target);
-
-    if cross_face {
+    let response = if cross_face {
         let plan = plan.as_ref().expect("cross-face plan exists");
         let upstream = match state.proxy.forward_upstream(req, route).await {
             Ok(response) => response,
@@ -159,17 +232,114 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
                 return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
             }
         };
-        return convert_upstream_response(upstream, plan, state.metrics.clone()).await;
+        convert_upstream_response(upstream, plan, state.metrics.clone()).await
+    } else {
+        match state.proxy.forward(req, route).await {
+            Ok(response) => response,
+            Err(error) => {
+                state.metrics.errors_total.inc();
+                tracing::warn!(%error, route = %route.name, "upstream request failed");
+                return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+            }
+        }
+    };
+
+    if restore_response_model && let (Some(model), Some(face)) = (original_model, source_face) {
+        return restore_response_model_stream(response, face, &model, state.metrics.clone()).await;
     }
 
-    match state.proxy.forward(req, route).await {
-        Ok(response) => response,
+    response
+}
+
+async fn restore_response_model_stream(
+    response: Response,
+    face: Face,
+    model: &str,
+    metrics: Arc<Metrics>,
+) -> Response {
+    let (parts, body) = response.into_parts();
+    if !parts.status.is_success() {
+        return Response::from_parts(parts, body);
+    }
+    let content_type = parts
+        .headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    if content_type.starts_with("text/event-stream") {
+        let model = model.to_string();
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+        let mut stream = body.into_data_stream();
+        tokio::spawn(async move {
+            let mut parser = SseParser::new();
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        for frame in parser.push(&bytes) {
+                            let frame = patch_sse_frame_model(frame, face, &model);
+                            let encoded = encode_frame(&frame);
+                            if sender.send(Ok(Bytes::from(encoded))).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        metrics.errors_total.inc();
+                        let _ = sender
+                            .send(Err(std::io::Error::other(error.to_string())))
+                            .await;
+                        return;
+                    }
+                }
+            }
+            if let Some(frame) = parser.finish() {
+                let frame = patch_sse_frame_model(frame, face, &model);
+                let _ = sender.send(Ok(Bytes::from(encode_frame(&frame)))).await;
+            }
+        });
+        let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
+        *response.status_mut() = parts.status;
+        *response.headers_mut() = parts.headers;
+        response.headers_mut().remove("content-length");
+        return response;
+    }
+
+    if !content_type.starts_with("application/json") {
+        return Response::from_parts(parts, body);
+    }
+
+    let bytes = match body.collect().await {
+        Ok(collected) => collected.to_bytes(),
         Err(error) => {
-            state.metrics.errors_total.inc();
-            tracing::warn!(%error, route = %route.name, "upstream request failed");
+            metrics.errors_total.inc();
+            return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+        }
+    };
+    match wire::patch_response_model(&bytes, model) {
+        Ok(patched) => {
+            let mut response = Response::new(Body::from(patched));
+            *response.status_mut() = parts.status;
+            *response.headers_mut() = parts.headers;
+            response.headers_mut().remove("content-length");
+            response
+        }
+        Err(error) => {
+            metrics.errors_total.inc();
             error_response(StatusCode::BAD_GATEWAY, &error.to_string())
         }
     }
+}
+
+fn patch_sse_frame_model(mut frame: oxa_sse::Frame, face: Face, model: &str) -> oxa_sse::Frame {
+    if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&frame.data) {
+        wire::patch_response_model_in_value(face, &mut value, model);
+        if let Ok(data) = serde_json::to_vec(&value) {
+            frame.data = data;
+        }
+    }
+    frame
 }
 
 async fn convert_upstream_response(
