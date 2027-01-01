@@ -22,7 +22,7 @@ fn logging_config(dir: &Path) -> LoggingConfig {
         log_response_bodies: false,
         file: Some(dir.join("oxa-guard.log")),
         rotation: LogRotation::Daily,
-        max_file_size_bytes: None,
+        max_file_size: None,
         max_log_files: 7,
     }
 }
