@@ -1,0 +1,83 @@
+name: ci
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.arch }}
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --all-targets
+      - name: Build release binary
+        run: cargo build --locked --release
+
+  static-build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: static-${{ matrix.target }}
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools musl-dev
+      - name: Configure musl compiler
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cc="$(command -v musl-gcc || command -v "${TARGET%%-*}-linux-musl-gcc")"
+          target_key="${TARGET//-/_}"
+          echo "CC_${target_key}=${cc}" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_${target_key^^}_LINKER=${cc}" >> "$GITHUB_ENV"
+      - name: Build static binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          ./scripts/build-static.sh
+          info="$(file "target/${TARGET}/release/oxa-guard")"
+          echo "$info"
+          case "$info" in
+            *"statically linked"*|*"static-pie linked"*) ;;
+            *)
+              echo "expected a statically linked binary" >&2
+              exit 1
+              ;;
+          esac
