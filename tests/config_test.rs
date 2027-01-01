@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use oxa_guard::config::Config;
+use oxa_guard::config::{Config, LogRotation};
 
 fn write_tmp(name: &str, body: &str) -> PathBuf {
     let dir = std::env::temp_dir().join("oxa-guard-tests");
@@ -243,4 +243,139 @@ fn classifier_rejects_empty_policy_file() {
     );
     let error = Config::load(&path).unwrap_err().to_string();
     assert!(error.contains("is empty"), "{error}");
+}
+
+fn config_with_logging(logging: &str) -> String {
+    format!(
+        r#"
+[server]
+listen = "127.0.0.1:3426"
+
+[logging]
+{logging}
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+[[routes]]
+name = "catch-all"
+match = {{ path_prefix = "/" }}
+action = "passthrough"
+upstream = "magpie"
+"#
+    )
+}
+
+#[test]
+fn logging_defaults_without_file() {
+    let path = write_tmp(
+        "logging-defaults.toml",
+        &config_with_logging(r#"level = "info""#),
+    );
+    let config = Config::load(&path).unwrap();
+    assert!(config.logging.file.is_none());
+    assert_eq!(config.logging.rotation, LogRotation::Daily);
+    assert_eq!(config.logging.max_file_size_bytes, None);
+    assert_eq!(config.logging.max_log_files, 30);
+}
+
+#[test]
+fn logging_file_rotation_fields_parse() {
+    let path = write_tmp(
+        "logging-file.toml",
+        &config_with_logging(
+            r#"
+level = "debug"
+format = "json"
+file = "/var/log/oxa-guard/oxa-guard.log"
+rotation = "hourly"
+max_file_size_bytes = 104857600
+max_log_files = 14
+"#,
+        ),
+    );
+    let config = Config::load(&path).unwrap();
+    assert_eq!(config.logging.level, "debug");
+    assert_eq!(config.logging.format, "json");
+    assert_eq!(
+        config.logging.file.as_deref(),
+        Some(std::path::Path::new("/var/log/oxa-guard/oxa-guard.log"))
+    );
+    assert_eq!(config.logging.rotation, LogRotation::Hourly);
+    assert_eq!(config.logging.max_file_size_bytes, Some(104857600));
+    assert_eq!(config.logging.max_log_files, 14);
+}
+
+#[test]
+fn logging_relative_file_resolves_against_config_dir() {
+    let root = std::env::temp_dir().join("oxa-guard-tests/relative-logging");
+    let etc = root.join("etc");
+    std::fs::create_dir_all(&etc).unwrap();
+    let config_path = etc.join("oxa-guard.toml");
+    std::fs::write(
+        &config_path,
+        config_with_logging(r#"file = "logs/oxa-guard.log""#),
+    )
+    .unwrap();
+
+    let config = Config::load(&config_path).unwrap();
+    assert_eq!(
+        config.logging.file.as_deref(),
+        Some(etc.join("logs/oxa-guard.log").as_path())
+    );
+}
+
+#[test]
+fn logging_rejects_invalid_rotation() {
+    let path = write_tmp(
+        "logging-bad-rotation.toml",
+        &config_with_logging(
+            r#"
+file = "oxa-guard.log"
+rotation = "weekly"
+"#,
+        ),
+    );
+    let error = Config::load(&path).unwrap_err().to_string();
+    assert!(error.contains("weekly"), "{error}");
+}
+
+#[test]
+fn logging_rejects_zero_max_log_files() {
+    let path = write_tmp(
+        "logging-zero-files.toml",
+        &config_with_logging(
+            r#"
+file = "oxa-guard.log"
+max_log_files = 0
+"#,
+        ),
+    );
+    let error = Config::load(&path).unwrap_err().to_string();
+    assert!(error.contains("max_log_files"), "{error}");
+}
+
+#[test]
+fn logging_rejects_zero_max_file_size() {
+    let path = write_tmp(
+        "logging-zero-size.toml",
+        &config_with_logging(
+            r#"
+file = "oxa-guard.log"
+max_file_size_bytes = 0
+"#,
+        ),
+    );
+    let error = Config::load(&path).unwrap_err().to_string();
+    assert!(error.contains("max_file_size_bytes"), "{error}");
+}
+
+#[test]
+fn logging_rejects_empty_file() {
+    let path = write_tmp(
+        "logging-empty-file.toml",
+        &config_with_logging(r#"file = """#),
+    );
+    let error = Config::load(&path).unwrap_err().to_string();
+    assert!(error.contains("logging.file"), "{error}");
 }

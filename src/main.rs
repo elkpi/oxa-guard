@@ -17,14 +17,7 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let config = Config::load(&args.config)?;
 
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&config.logging.level));
-    let subscriber = tracing_subscriber::fmt().with_env_filter(env_filter);
-    if config.logging.format == "json" {
-        subscriber.json().init();
-    } else {
-        subscriber.init();
-    }
+    let _logging_guard = oxa_guard::logging::init(&config.logging)?;
 
     server::run(config).await
 }

@@ -1,0 +1,154 @@
+use std::io::Write;
+use std::path::Path;
+
+use anyhow::Context;
+use flexi_logger::writers::{ArcFileLogWriter, FileLogWriter, FileLogWriterHandle};
+use flexi_logger::{Age, Cleanup, Criterion, FileSpec, Naming, WriteMode};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, fmt, registry};
+
+use crate::config::{LogRotation, LoggingConfig};
+
+/// Keeps the logging backend resources alive until the process exits.
+pub struct LoggingGuard {
+    file_writer: Option<ArcFileLogWriter>,
+    _file_handle: Option<FileLogWriterHandle>,
+}
+
+impl LoggingGuard {
+    /// Flushes buffered log lines to the log file.
+    pub fn flush(&self) -> std::io::Result<()> {
+        if let Some(writer) = &self.file_writer {
+            let mut writer = writer.clone();
+            writer.flush()?;
+        }
+        Ok(())
+    }
+}
+
+/// Installs the global tracing subscriber.
+///
+/// Always logs to stdout. When `logging.file` is set, formatted log lines are
+/// also written to a local file with local-time rotation, optional size-based
+/// rotation, and a bounded number of rotated files.
+pub fn init(logging: &LoggingConfig) -> anyhow::Result<LoggingGuard> {
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&logging.level));
+
+    let (file_writer, file_handle) = match &logging.file {
+        Some(path) => {
+            let (writer, handle) = build_file_writer(logging, path)?;
+            (Some(writer), Some(handle))
+        }
+        None => (None, None),
+    };
+
+    match (logging.format == "json", &file_writer) {
+        (true, Some(writer)) => {
+            let writer = writer.clone();
+            registry()
+                .with(env_filter)
+                .with(fmt::layer().json().with_writer(std::io::stdout))
+                .with(
+                    fmt::layer()
+                        .json()
+                        .with_ansi(false)
+                        .with_writer(move || writer.clone()),
+                )
+                .try_init()
+                .context("initialize tracing subscriber")?;
+        }
+        (true, None) => {
+            registry()
+                .with(env_filter)
+                .with(fmt::layer().json().with_writer(std::io::stdout))
+                .try_init()
+                .context("initialize tracing subscriber")?;
+        }
+        (false, Some(writer)) => {
+            let writer = writer.clone();
+            registry()
+                .with(env_filter)
+                .with(fmt::layer().with_writer(std::io::stdout))
+                .with(
+                    fmt::layer()
+                        .with_ansi(false)
+                        .with_writer(move || writer.clone()),
+                )
+                .try_init()
+                .context("initialize tracing subscriber")?;
+        }
+        (false, None) => {
+            registry()
+                .with(env_filter)
+                .with(fmt::layer().with_writer(std::io::stdout))
+                .try_init()
+                .context("initialize tracing subscriber")?;
+        }
+    }
+
+    Ok(LoggingGuard {
+        file_writer,
+        _file_handle: file_handle,
+    })
+}
+
+fn build_file_writer(
+    logging: &LoggingConfig,
+    path: &Path,
+) -> anyhow::Result<(ArcFileLogWriter, FileLogWriterHandle)> {
+    let file_spec = FileSpec::try_from(path.to_path_buf())
+        .with_context(|| format!("invalid logging.file {}", path.display()))?;
+    FileLogWriter::builder(file_spec)
+        .rotate(
+            rotation_criterion(logging),
+            Naming::Timestamps,
+            Cleanup::KeepLogFiles(logging.max_log_files),
+        )
+        .append()
+        .write_mode(WriteMode::BufferAndFlush)
+        .try_build_with_handle()
+        .with_context(|| format!("initialize log file {}", path.display()))
+}
+
+fn rotation_criterion(logging: &LoggingConfig) -> Criterion {
+    let age = match logging.rotation {
+        LogRotation::Minutely => Age::Minute,
+        LogRotation::Hourly => Age::Hour,
+        LogRotation::Daily => Age::Day,
+    };
+    match logging.max_file_size_bytes {
+        Some(max_size) => Criterion::AgeOrSize(age, max_size),
+        None => Criterion::Age(age),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn criterion(rotation: LogRotation, max_file_size_bytes: Option<u64>) -> String {
+        let logging = LoggingConfig {
+            rotation,
+            max_file_size_bytes,
+            ..LoggingConfig::default()
+        };
+        format!("{:?}", rotation_criterion(&logging))
+    }
+
+    #[test]
+    fn maps_local_time_rotation_to_flexi_age() {
+        assert_eq!(criterion(LogRotation::Daily, None), "Age(Day)");
+        assert_eq!(criterion(LogRotation::Hourly, None), "Age(Hour)");
+        assert_eq!(criterion(LogRotation::Minutely, None), "Age(Minute)");
+    }
+
+    #[test]
+    fn combines_rotation_and_size_limit() {
+        assert_eq!(
+            criterion(LogRotation::Daily, Some(1024)),
+            "AgeOrSize(Day, 1024)"
+        );
+    }
+}

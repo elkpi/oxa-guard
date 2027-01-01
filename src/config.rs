@@ -65,10 +65,30 @@ pub struct LoggingConfig {
     pub level: String,
     #[serde(default = "default_log_format")]
     pub format: String,
+    /// Optional local log file path. Relative paths resolve against the config file directory.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    #[serde(default)]
+    pub rotation: LogRotation,
+    /// Optional single-file size limit in bytes; rotation also triggers when exceeded.
+    #[serde(default)]
+    pub max_file_size_bytes: Option<u64>,
+    /// Maximum number of rotated log files kept (excluding the current file).
+    #[serde(default = "default_max_log_files")]
+    pub max_log_files: usize,
     #[serde(default)]
     pub log_request_bodies: bool,
     #[serde(default)]
     pub log_response_bodies: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LogRotation {
+    Minutely,
+    Hourly,
+    #[default]
+    Daily,
 }
 
 impl Default for LoggingConfig {
@@ -76,6 +96,10 @@ impl Default for LoggingConfig {
         Self {
             level: default_log_level(),
             format: default_log_format(),
+            file: None,
+            rotation: LogRotation::default(),
+            max_file_size_bytes: None,
+            max_log_files: default_max_log_files(),
             log_request_bodies: false,
             log_response_bodies: false,
         }
@@ -243,12 +267,12 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path)?;
         let mut config: Self = toml::from_str(&text)?;
-        config.resolve_policy_files(path.parent());
+        config.resolve_paths(path.parent());
         config.validate()?;
         Ok(config)
     }
 
-    fn resolve_policy_files(&mut self, base_dir: Option<&Path>) {
+    fn resolve_paths(&mut self, base_dir: Option<&Path>) {
         let Some(base_dir) = base_dir.filter(|dir| !dir.as_os_str().is_empty()) else {
             return;
         };
@@ -259,9 +283,35 @@ impl Config {
                 classifier.policy_file = Some(base_dir.join(policy_file));
             }
         }
+        if let Some(file) = &mut self.logging.file
+            && file.is_relative()
+            && !file.as_os_str().is_empty()
+        {
+            *file = base_dir.join(file.as_path());
+        }
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self
+            .logging
+            .file
+            .as_ref()
+            .is_some_and(|file| file.as_os_str().is_empty())
+        {
+            return Err(ConfigError::Validation(
+                "logging.file must not be empty".to_string(),
+            ));
+        }
+        if self.logging.max_file_size_bytes == Some(0) {
+            return Err(ConfigError::Validation(
+                "logging.max_file_size_bytes must be greater than 0".to_string(),
+            ));
+        }
+        if self.logging.max_log_files == 0 {
+            return Err(ConfigError::Validation(
+                "logging.max_log_files must be greater than 0".to_string(),
+            ));
+        }
         if self.upstreams.is_empty() {
             return Err(ConfigError::Validation(
                 "at least one upstream is required".to_string(),
@@ -413,6 +463,10 @@ fn default_log_level() -> String {
 
 fn default_log_format() -> String {
     "text".to_string()
+}
+
+fn default_max_log_files() -> usize {
+    30
 }
 
 fn default_metrics_enabled() -> bool {
