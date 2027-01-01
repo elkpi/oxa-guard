@@ -1,4 +1,5 @@
 pub mod config;
+pub mod guards;
 pub mod metrics;
 pub mod pipeline;
 pub mod protocol;

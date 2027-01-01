@@ -22,12 +22,10 @@ pub struct Config {
     pub upstreams: BTreeMap<String, UpstreamConfig>,
     #[serde(default)]
     pub routes: Vec<RouteConfig>,
-    /// Reserved for adapters; M2+ validates these.
     #[serde(default)]
-    pub guards: BTreeMap<String, toml::Value>,
-    /// Reserved for adapters; M2+ validates these.
+    pub guards: GuardsConfig,
     #[serde(default)]
-    pub classifiers: BTreeMap<String, toml::Value>,
+    pub classifiers: BTreeMap<String, ClassifierConfig>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -108,6 +106,74 @@ pub struct UpstreamConfig {
     pub base_url: Url,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardsConfig {
+    #[serde(default)]
+    pub claude_safeguards: Option<ClaudeSafeguardsConfig>,
+    #[serde(default)]
+    pub dsh_review: Option<DshReviewConfig>,
+    #[serde(default)]
+    pub codex_review: Option<CodexReviewConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaudeSafeguardsConfig {
+    pub classifier: String,
+    #[serde(default = "default_true")]
+    pub strip_safeguards: bool,
+    #[serde(default = "default_true")]
+    pub strip_beta_header: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DshReviewConfig {
+    pub model: String,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default = "default_true")]
+    pub restore_response_model: bool,
+    #[serde(default = "default_on_error")]
+    pub on_error: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexReviewConfig {
+    pub model: String,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default = "default_true")]
+    pub restore_response_model: bool,
+    #[serde(default = "default_on_error")]
+    pub on_error: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassifierConfig {
+    pub upstream: String,
+    #[serde(default = "default_classifier_face")]
+    pub face: Face,
+    pub model: String,
+    #[serde(default)]
+    pub temperature: f32,
+    #[serde(default = "default_classifier_timeout", with = "humantime_serde")]
+    pub timeout: Duration,
+    #[serde(default = "default_max_input_chars")]
+    pub max_input_chars: usize,
+    #[serde(default = "default_entry_max_chars")]
+    pub entry_max_chars: usize,
+    #[serde(default = "default_tool_result_max_chars")]
+    pub tool_result_max_chars: usize,
+    #[serde(default = "default_true")]
+    pub fail_closed: bool,
+    #[serde(default = "default_auth")]
+    pub auth: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -210,6 +276,38 @@ impl Config {
                 }
                 _ => {}
             }
+            if let Some(guard) = &route.guard {
+                let known = match guard.as_str() {
+                    "claude_safeguards" => self.guards.claude_safeguards.is_some(),
+                    "dsh_review" => self.guards.dsh_review.is_some(),
+                    "codex_review" => self.guards.codex_review.is_some(),
+                    _ => false,
+                };
+                if !known {
+                    return Err(ConfigError::Validation(format!(
+                        "route {} references unknown guard {}",
+                        route.name, guard
+                    )));
+                }
+            }
+        }
+
+        if let Some(claude) = &self.guards.claude_safeguards
+            && !self.classifiers.contains_key(&claude.classifier)
+        {
+            return Err(ConfigError::Validation(format!(
+                "claude_safeguards references unknown classifier {}",
+                claude.classifier
+            )));
+        }
+
+        for classifier in self.classifiers.values() {
+            if !self.upstreams.contains_key(&classifier.upstream) {
+                return Err(ConfigError::Validation(format!(
+                    "classifier references unknown upstream {}",
+                    classifier.upstream
+                )));
+            }
         }
 
         Ok(())
@@ -279,4 +377,36 @@ fn default_metrics_path() -> String {
 
 fn default_priority() -> u32 {
     100
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_on_error() -> String {
+    "fail".to_string()
+}
+
+fn default_classifier_face() -> Face {
+    Face::AnthropicMessages
+}
+
+fn default_classifier_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn default_max_input_chars() -> usize {
+    24_000
+}
+
+fn default_entry_max_chars() -> usize {
+    2_000
+}
+
+fn default_tool_result_max_chars() -> usize {
+    500
+}
+
+fn default_auth() -> String {
+    "inherit".to_string()
 }
