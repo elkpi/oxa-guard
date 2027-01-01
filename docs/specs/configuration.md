@@ -14,10 +14,10 @@ shutdown_grace = "10s"
 [logging]
 level = "info"
 format = "text"                      # text | json；同时作用于 stdout 与文件
-# file = "/var/log/oxa-guard/oxa-guard.log" # 可选；设置后同时写 stdout 与本地文件
-rotation = "daily"                   # minutely | hourly | daily（本地时区）
+# file = "/var/log/oxa-guard/oxa-guard.log" # 可选；当前日志软链接（实际文件按周期命名）
+rotation = "daily"                   # minutely | hourly | daily（本地时区，决定文件名时间粒度）
 # max_file_size = "100M"             # 可选；单文件大小上限（K/M/G/T，1024 进制；也可写字节数）
-max_log_files = 30                   # 轮转后保留的历史文件数（不含当前文件）
+max_log_files = 30                   # 最多保留的日志文件数（含当前文件）
 log_request_bodies = false           # 默认 false；即使 true 也脱敏
 log_response_bodies = false
 
@@ -151,14 +151,14 @@ upstream = "magpie"
 |---|---|---|
 | `level` | `info` | `trace` / `debug` / `info` / `warn` / `error`；`RUST_LOG` 优先生效 |
 | `format` | `text` | `text` / `json`；同时作用于 stdout 与文件 |
-| `file` | 未设置 | 本地日志文件路径；相对路径按配置文件所在目录解析；设置后 stdout 仍写入 |
-| `rotation` | `daily` | 本地时区时间轮转：`minutely` / `hourly` / `daily`；跨周期后首次写入触发，例如 `daily` 在本地 0 点后第一条日志切换 |
+| `file` | 未设置 | 本地日志文件路径，作为指向当前实际日志文件的软链接；相对路径按配置文件所在目录解析；设置后 stdout 仍写入 |
+| `rotation` | `daily` | 本地时区时间轮转：`minutely` / `hourly` / `daily`；跨周期后首次写入触发，例如 `hourly` 在本地整点后第一条日志切换；同时决定实际文件名的时间粒度 |
 | `max_file_size` | 未设置 | 单文件大小上限，>0；支持 `K` / `M` / `G` / `T`（1024 进制，也可写 `KB` / `MiB` 等）或纯字节数，如 `"10M"`、`"1G"`、`"104857600"`；TOML 字符串需加引号；与 `rotation` 同时生效，任一条件满足即在下一条日志前轮转 |
-| `max_log_files` | `30` | 轮转后保留的历史文件数上限（不含当前文件，>0）；超出时删除最旧文件 |
+| `max_log_files` | `30` | 最多保留的日志文件数上限（含当前文件，>0）；超出时删除最旧文件 |
 | `log_request_bodies` | `false` | 默认关闭；即使开启也会脱敏 |
 | `log_response_bodies` | `false` | 默认关闭；即使开启也会脱敏 |
 
-设置 `file` 后，当前文件命名为 `<basename>_rCURRENT.<ext>`（例如 `oxa-guard_rCURRENT.log`），轮转时重命名为带本地时间缀的 `<basename>_r<YYYY-MM-DD_HH-MM-SS>.<ext>`；同一秒内多次轮转追加 `.restart-NNNN`。文件以追加方式打开，重启后继续写入当前文件。写入先缓冲、周期 flush，进程正常退出时立即 flush。文件大小判断在下一条日志写入前进行，因此单文件最多超出 `max_file_size` 一条日志。文件中的 `text` 输出不含 ANSI 颜色转义（stdout 保持终端着色）。
+设置 `file` 后，实际日志文件按 `rotation` 粒度以本地时间命名（`<basename>_<时间>.<ext>`）：`minutely` 为 `<YYYY-MM-DD-HH-MM>`，`hourly` 为 `<YYYY-MM-DD-HH>`，`daily` 为 `<YYYY-MM-DD>`（例如 `oxa-guard_2027-01-01-19.log`）。配置的 `file` 路径（例如 `oxa-guard.log`）是指向当前实际文件的软链接，轮转时自动更新；同一周期内因大小上限多次轮转时追加 `.restart-NNNN`（例如 `oxa-guard_2027-01-01-19.restart-0001.log`）。文件以追加方式打开，重启后继续写入当前周期文件。写入先缓冲、周期 flush，进程正常退出时立即 flush。文件大小判断在下一条日志写入前进行，因此单文件最多超出 `max_file_size` 一条日志。文件中的 `text` 输出不含 ANSI 颜色转义（stdout 保持终端着色）。
 
 ### `[classifiers.<name>]`
 
