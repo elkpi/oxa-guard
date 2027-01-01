@@ -13,11 +13,13 @@ use http_body_util::BodyExt;
 use serde_json::json;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::config::Config;
+use crate::classifier::{Classifier, ClassifierError, Outcome, ToolUseInfo, build_verdict};
+use crate::config::{ClassifierConfig, Config};
 use crate::guards;
+use crate::guards::claude_safeguards::{self, ToolUseCollector};
 use crate::metrics::Metrics;
 use crate::pipeline::{self, RoutePlan};
-use crate::protocol::{StreamDecoder, StreamEncoder};
+use crate::protocol::{self, StreamDecoder, StreamEncoder};
 use crate::proxy::{Proxy, filter_response_headers};
 use crate::route::{Action, Face, RequestMeta, RouteMatcher, infer_face};
 use crate::sse::{SseParser, encode_frame};
@@ -28,16 +30,27 @@ struct AppState {
     config: Arc<Config>,
     matcher: Arc<RouteMatcher>,
     proxy: Arc<Proxy>,
+    classifier: Arc<Classifier>,
     metrics: Arc<Metrics>,
+}
+
+struct ClaudeGuardContext {
+    classifier_config: ClassifierConfig,
+    classifier_context: Option<serde_json::Value>,
+    request_body: serde_json::Value,
+    auth_headers: HeaderMap,
+    fail_closed: bool,
 }
 
 pub fn build_router(config: Config) -> Router {
     let matcher = RouteMatcher::new(config.routes.clone());
     let proxy = Proxy::new(&config).expect("validated config must build a proxy client");
+    let classifier = Classifier::new(&config).expect("validated config must build a classifier");
     let state = AppState {
         config: Arc::new(config),
         matcher: Arc::new(matcher),
         proxy: Arc::new(proxy),
+        classifier: Arc::new(classifier),
         metrics: Arc::new(Metrics::new()),
     };
 
@@ -79,12 +92,13 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
 async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response {
     state.metrics.requests_total.inc();
 
-    let (parts, body) = req.into_parts();
+    let (mut parts, body) = req.into_parts();
     let path = parts.uri.path().to_string();
 
     let mut body = Some(body);
     let mut body_bytes: Option<Bytes> = None;
     let mut json_body = None;
+    let mut claude_guard: Option<ClaudeGuardContext> = None;
 
     if state.matcher.needs_body() && is_llm_path(&path) {
         let taken = body.take().expect("body is present");
@@ -179,11 +193,72 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
                 }
             }
             Some("claude_safeguards") => {
-                state.metrics.errors_total.inc();
-                return error_response(
-                    StatusCode::NOT_IMPLEMENTED,
-                    "claude_safeguards is not implemented yet",
-                );
+                let Some(config) = state.config.guards.claude_safeguards.as_ref() else {
+                    state.metrics.errors_total.inc();
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "missing claude_safeguards config",
+                    );
+                };
+                let request_bytes = bytes.clone();
+                match claude_safeguards::extract_safeguards(&request_bytes) {
+                    Ok(Some(info)) => {
+                        let Some(classifier_config) =
+                            state.config.classifiers.get(&config.classifier).cloned()
+                        else {
+                            state.metrics.errors_total.inc();
+                            return error_response(
+                                StatusCode::BAD_GATEWAY,
+                                "missing classifier config",
+                            );
+                        };
+                        let Ok(request_body) =
+                            serde_json::from_slice::<serde_json::Value>(&request_bytes)
+                        else {
+                            state.metrics.errors_total.inc();
+                            return error_response(
+                                StatusCode::BAD_REQUEST,
+                                "invalid JSON request body",
+                            );
+                        };
+                        claude_guard = Some(ClaudeGuardContext {
+                            classifier_config,
+                            classifier_context: info.classifier_context,
+                            request_body,
+                            auth_headers: parts.headers.clone(),
+                            fail_closed: state
+                                .config
+                                .classifiers
+                                .get(&config.classifier)
+                                .map(|classifier| classifier.fail_closed)
+                                .unwrap_or(true),
+                        });
+                        if config.strip_safeguards {
+                            match claude_safeguards::strip_safeguards(&request_bytes) {
+                                Ok(stripped) => body_bytes = Some(Bytes::from(stripped)),
+                                Err(error) => {
+                                    state.metrics.errors_total.inc();
+                                    tracing::warn!(%error, route = %route.name, "strip safeguards failed");
+                                    return error_response(
+                                        StatusCode::BAD_REQUEST,
+                                        &error.to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        if config.strip_beta_header {
+                            claude_safeguards::strip_beta_header(&mut parts.headers);
+                        }
+                    }
+                    Ok(None) => {
+                        // Ordinary Messages request without safeguards: passthrough.
+                    }
+                    Err(error) => {
+                        state.metrics.errors_total.inc();
+                        tracing::warn!(%error, route = %route.name, "parse safeguards failed");
+                        return error_response(StatusCode::BAD_REQUEST, &error.to_string());
+                    }
+                }
             }
             _ => {
                 state.metrics.errors_total.inc();
@@ -244,11 +319,273 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
         }
     };
 
-    if restore_response_model && let (Some(model), Some(face)) = (original_model, source_face) {
-        return restore_response_model_stream(response, face, &model, state.metrics.clone()).await;
+    let response = if restore_response_model
+        && let (Some(model), Some(face)) = (original_model, source_face)
+    {
+        restore_response_model_stream(response, face, &model, state.metrics.clone()).await
+    } else {
+        response
+    };
+
+    if let Some(guard) = claude_guard {
+        return apply_claude_guard(
+            response,
+            guard,
+            state.classifier.clone(),
+            state.metrics.clone(),
+        )
+        .await;
     }
 
     response
+}
+
+async fn apply_claude_guard(
+    response: Response,
+    guard: ClaudeGuardContext,
+    classifier: Arc<Classifier>,
+    metrics: Arc<Metrics>,
+) -> Response {
+    let (parts, body) = response.into_parts();
+    if !parts.status.is_success() {
+        return Response::from_parts(parts, body);
+    }
+    let content_type = parts
+        .headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+
+    if content_type.starts_with("text/event-stream") {
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+        let mut stream = body.into_data_stream();
+        tokio::spawn(async move {
+            let mut parser = SseParser::new();
+            let mut decoder = StreamDecoder::new(Face::AnthropicMessages);
+            let mut collector = ToolUseCollector::new();
+            let mut held: Vec<oxa_sse::Frame> = Vec::new();
+            let mut already_has_results = false;
+
+            let process_frame = |frame: oxa_sse::Frame,
+                                 held: &mut Vec<oxa_sse::Frame>,
+                                 already_has_results: &mut bool,
+                                 decoder: &mut StreamDecoder,
+                                 collector: &mut ToolUseCollector| {
+                let event_name = sse_event_name(&frame);
+                if !frame.data.is_empty()
+                    && let Ok(text) = std::str::from_utf8(&frame.data)
+                {
+                    match decoder.feed_json(text) {
+                        Ok(events) => {
+                            for event in events {
+                                collector.feed(&event);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "claude stream decode failed");
+                        }
+                    }
+                }
+                if event_name == "message_delta" || event_name == "message_stop" {
+                    if event_name == "message_delta"
+                        && claude_safeguards::delta_has_safeguard_results(&frame.data)
+                    {
+                        *already_has_results = true;
+                    }
+                    held.push(frame);
+                    return None;
+                }
+                Some(encode_frame(&frame))
+            };
+
+            while let Some(chunk) = stream.next().await {
+                match chunk {
+                    Ok(bytes) => {
+                        for frame in parser.push(&bytes) {
+                            if let Some(encoded) = process_frame(
+                                frame,
+                                &mut held,
+                                &mut already_has_results,
+                                &mut decoder,
+                                &mut collector,
+                            ) && sender.send(Ok(Bytes::from(encoded))).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        metrics.errors_total.inc();
+                        let _ = sender
+                            .send(Err(std::io::Error::other(error.to_string())))
+                            .await;
+                        return;
+                    }
+                }
+            }
+
+            if let Some(frame) = parser.finish()
+                && let Some(encoded) = process_frame(
+                    frame,
+                    &mut held,
+                    &mut already_has_results,
+                    &mut decoder,
+                    &mut collector,
+                )
+                && sender.send(Ok(Bytes::from(encoded))).await.is_err()
+            {
+                return;
+            }
+
+            if let Ok(events) = decoder.flush() {
+                for event in events {
+                    collector.feed(&event);
+                }
+            }
+            let tool_uses = collector.finish();
+            let delta_index = held
+                .iter()
+                .rposition(|frame| sse_event_name(frame) == "message_delta");
+
+            if tool_uses.is_empty() || already_has_results || delta_index.is_none() {
+                for frame in held {
+                    if sender
+                        .send(Ok(Bytes::from(encode_frame(&frame))))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                return;
+            }
+
+            let outcomes = classify_tools(&classifier, &guard, &tool_uses).await;
+            let verdict = verdict_from_outcomes(&tool_uses, outcomes, guard.fail_closed);
+            let delta_index = delta_index.expect("delta index exists");
+            for (index, frame) in held.into_iter().enumerate() {
+                let frame = if index == delta_index {
+                    match claude_safeguards::inject_stream_delta(&frame.data, &verdict) {
+                        Ok(data) => oxa_sse::Frame::new(frame.event.clone(), data),
+                        Err(error) => {
+                            tracing::warn!(%error, "inject safeguard_results failed");
+                            frame
+                        }
+                    }
+                } else {
+                    frame
+                };
+                if sender
+                    .send(Ok(Bytes::from(encode_frame(&frame))))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        let mut response = Response::new(Body::from_stream(ReceiverStream::new(receiver)));
+        *response.status_mut() = parts.status;
+        *response.headers_mut() = parts.headers;
+        response.headers_mut().remove("content-length");
+        return response;
+    }
+
+    if !content_type.starts_with("application/json") {
+        return Response::from_parts(parts, body);
+    }
+
+    let bytes = match body.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(error) => {
+            metrics.errors_total.inc();
+            return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+        }
+    };
+    if claude_safeguards::has_safeguard_results(&bytes) {
+        return response_with_body(parts.status, parts.headers, Body::from(bytes));
+    }
+    let response_ir = match protocol::decode_response(Face::AnthropicMessages, &bytes) {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::warn!(%error, "claude response decode failed; passing through");
+            return response_with_body(parts.status, parts.headers, Body::from(bytes));
+        }
+    };
+    let tool_uses = claude_safeguards::collect_tool_uses_from_response(&response_ir);
+    if tool_uses.is_empty() {
+        return response_with_body(parts.status, parts.headers, Body::from(bytes));
+    }
+
+    let outcomes = classify_tools(&classifier, &guard, &tool_uses).await;
+    let verdict = verdict_from_outcomes(&tool_uses, outcomes, guard.fail_closed);
+    match claude_safeguards::inject_non_stream(&bytes, &verdict) {
+        Ok(patched) => {
+            let mut headers = parts.headers;
+            headers.remove("content-length");
+            response_with_body(parts.status, headers, Body::from(patched))
+        }
+        Err(error) => {
+            metrics.errors_total.inc();
+            tracing::warn!(%error, "inject safeguard_results failed");
+            error_response(StatusCode::BAD_GATEWAY, &error.to_string())
+        }
+    }
+}
+
+async fn classify_tools(
+    classifier: &Classifier,
+    guard: &ClaudeGuardContext,
+    tool_uses: &[ToolUseInfo],
+) -> Result<std::collections::BTreeMap<String, Outcome>, ClassifierError> {
+    classifier
+        .classify(
+            &guard.classifier_config,
+            guard.classifier_context.as_ref(),
+            &guard.request_body,
+            tool_uses,
+            &guard.auth_headers,
+        )
+        .await
+}
+
+fn verdict_from_outcomes(
+    tool_uses: &[ToolUseInfo],
+    outcomes: Result<std::collections::BTreeMap<String, Outcome>, ClassifierError>,
+    fail_closed: bool,
+) -> serde_json::Value {
+    match outcomes {
+        Ok(outcomes) => build_verdict(tool_uses, &outcomes, fail_closed, None),
+        Err(error) => {
+            tracing::warn!(%error, "classifier failed");
+            let reason = match error {
+                ClassifierError::Timeout => "timeout",
+                _ => "error",
+            };
+            build_verdict(
+                tool_uses,
+                &std::collections::BTreeMap::new(),
+                fail_closed,
+                Some(reason),
+            )
+        }
+    }
+}
+
+fn sse_event_name(frame: &oxa_sse::Frame) -> String {
+    if !frame.event.is_empty() {
+        return frame.event.clone();
+    }
+    serde_json::from_slice::<serde_json::Value>(&frame.data)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
 }
 
 async fn restore_response_model_stream(
