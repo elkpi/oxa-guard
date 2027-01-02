@@ -104,7 +104,7 @@ oxa-guard/
   - `oxa_guard_stream_errors_total{route}`；
   - `oxa_guard_conversion_loss_total{route,reason}`。
 - 日志字段：`session_id`、`client_ip`、`request_id`、route、method、path、source/target face、model（可脱敏）、status、duration、guard、classifier_result；不记录 body。
-- 请求日志：命中路由后创建 `request` span（字段 `session_id`、`client_ip`、route、method、path），span 内所有日志（含流式响应后台任务）自动携带这些字段；请求结束输出 `request completed`（`status`、`duration_ms`）。`session_id` 提取顺序与 [guard-claude-safeguards.md](guard-claude-safeguards.md) 的会话关联一致：`X-Magpie-Session` 优先，其次各 agent 会话 header，最后请求 body 的 `metadata.user_id`；缺失时为 `-`。`client_ip` 只记录 IP（不含端口），取值顺序：`X-Forwarded-For` 首个值（按逗号切分后 trim，须解析为合法 IPv4/IPv6）→ `X-Real-IP`（trim 后须为合法 IP）→ TCP 连接对端 IP（通过 `into_make_service_with_connect_info::<SocketAddr>()` 注入）→ `-`；非法代理头忽略，避免日志注入。
+- 请求日志：命中路由后创建 `request` span（字段 `session_id`、`client_ip`、route、method、path），span 内所有日志（含流式响应后台任务）自动携带这些字段；请求结束输出 `request completed`（`status`、`duration_ms`）。`session_id` 提取顺序与 [guard-claude-safeguards.md](guard-claude-safeguards.md) 的会话关联一致：`X-Magpie-Session` 优先，其次各 agent 会话 header，最后请求 body 的 `metadata.user_id`；缺失时为 `-`。`client_ip` 只记录 IP（不含端口），取值顺序：`X-Forwarded-For` 首个值（按逗号切分后 trim，须解析为合法 IPv4/IPv6）→ `X-Real-IP`（trim 后须为合法 IP）→ TCP 连接对端 IP（通过 `into_make_service_with_connect_info::<SocketAddr>()` 注入）→ `-`；非法代理头忽略，避免日志注入；IPv4-mapped IPv6 形式（如双栈监听到的 `::ffff:127.0.0.1`）统一归一化为 IPv4 格式输出。
 - 日志输出：始终写 stdout；配置 `logging.file` 时按同一 `format` 同时写入本地文件。文件按本地时区轮转（`minutely` / `hourly` / `daily`），实际文件按周期命名（如 `<basename>_<YYYY-MM-DD-HH>.<ext>`），配置的 `file` 路径为指向当前文件的软链接；可叠加单文件大小上限与文件数上限；退出时 flush。详见 [configuration.md](configuration.md)。
 
 ## 8. 版本与发布
