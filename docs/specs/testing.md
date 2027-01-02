@@ -27,6 +27,7 @@
 - `tests/session_log_test.rs`：请求日志携带 `session_id`（header 优先、`metadata.user_id` 兜底）、`request completed` 与请求内 warning 继承 span。
 - `tests/session_prefix_log_test.rs`：配置 `logging.session_id_prefix` 后日志 `session_id` 加前缀（缺省 `-` 不加前缀、warning 继承前缀），上游收到的会话 header 保持原值；`tests/config_test.rs` 覆盖默认值、解析与控制字符拒绝。
 - `tests/client_ip_log_test.rs`：请求日志携带 `client_ip`（`X-Forwarded-For` 首值 / `X-Real-IP` / 对端 socket IP / `-` 回退，非法代理头忽略，请求内 warning 继承 span）。
+- `tests/upstream_auth_test.rs`：upstream 配置 `api_key` 或认证 `headers` 时替换客户端认证头且不透传客户端 AK，未配置时透传，非认证自定义头不影响客户端认证；配置校验错误与日志均不泄露密钥值。
 
 ## 4. 真实 agent 验证
 

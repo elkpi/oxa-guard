@@ -77,6 +77,7 @@ oxa-guard/
 ## 5. Header 透传
 
 - 透传：`Authorization`、`x-api-key`、`anthropic-beta`、`OpenAI-*`、`x-deepseek-harness-*`、`user-agent`、自定义 header、query。
+- 上游认证覆盖：默认客户端认证头原样透传；当目标 upstream 配置了 `api_key`（非空）或 `headers` 中含认证头时，先移除客户端的 `Authorization` / `x-api-key` / `api-key` 再写入网关侧值（`api_key` 展开为 `Authorization: Bearer <api_key>` 与 `x-api-key: <api_key>`，最后应用 `upstream.headers` 覆盖），未配置认证覆盖时即使存在非认证 `upstream.headers` 也不改动客户端认证头。
 - 不转发 hop-by-hop：`Connection`、`Keep-Alive`、`Proxy-Authenticate`、`Proxy-Authorization`、`TE`、`Trailer`、`Transfer-Encoding`、`Upgrade`。
 - 重新计算 `Content-Length`；不转发原 `Host`。
 - guarded 路径：移除 `Accept-Encoding`，确保能解析 JSON/SSE；非 guarded 路径保留。
@@ -84,7 +85,7 @@ oxa-guard/
 
 ## 6. 安全与隐私
 
-- 不打印、不记录任何 API key、Bearer token、`ANTHROPIC_AUTH_TOKEN`、`Authorization`、`x-api-key`；日志中 header 值统一 `[redacted]`。
+- 不打印、不记录任何 API key、Bearer token、`ANTHROPIC_AUTH_TOKEN`、`Authorization`、`x-api-key`；配置中的 `upstreams.*.api_key` 与 `upstreams.*.headers` 的值同样不写入日志或配置校验错误（日志中 header 值统一 `[redacted]`）。
 - 分类器会看到 transcript、工具输入/输出；README 明确写出数据流与隐私边界。
 - `safeguards.classifier_context` 可能包含 cwd、home、trusted directories、git state；默认只发给配置的分类器 upstream，不写入日志。
 - 默认只监听 `127.0.0.1`；非 loopback 需要显式配置并建议前置 TLS。

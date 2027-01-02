@@ -28,7 +28,7 @@
   - `transcript`：按预算裁剪的消息列表（user/assistant/tool_result，保留角色和工具名；工具结果截断到 `tool_result_max_chars`，每条消息截断到 `entry_max_chars`）；
   - `tool_uses`：待判定的 `{id, name, input}` 数组；
   - `output_schema`：要求返回 `{"tool_uses": {"<id>": {"outcome": "not_flagged" | "flagged", "reason": "..."}}}`。
-- 认证：`auth = "inherit"` 时复制入站 `Authorization` / `x-api-key`；也支持 `auth = "none"` 和 `auth = "config"`（`headers` 表）。
+- 认证：`auth = "inherit"` 时复制入站 `Authorization` / `x-api-key`；也支持 `auth = "none"` 和 `auth = "config"`（使用所引用 `upstreams.<name>` 的 `api_key` / `headers`）。
 - 会话关联：分类器请求携带来源请求的会话 id，便于下游（如 Magpie）把安全审核调用归到同一会话：
   - 优先从入站请求 header 提取：`X-Magpie-Session` 优先，其次 agent 原生会话 header（与 Magpie `sessionOf` 一致：`x-opencode-session`、`x-session-affinity`、`x-session-id`、`session_id`、`session-id`、`x-claude-code-session-id`、`x-conversation-id`、`x-deepseek-harness-session-id`、`agent-session-id`、`x-mavis-session-id`、`x-grok-session-id`、`x-magpie-claude-session`）；入站存在的会话 header 原样复制到分类器请求，与 `auth` 模式无关；已通过 `[upstreams.<name>.headers]` 显式配置的同名 header 优先。
   - 入站无会话 header 时，从 Claude `/v1/messages` body 的 `metadata.user_id` 兜底解析，兼容两种 Claude Code 格式：2.x 的 JSON 字符串形式（取 `session_id`）和 1.x 的 `user_<hash>_account_<uuid>_session_<uuid>` 形式（取 `_session_` 之后部分）；仅在解析成功且通过校验时，在分类器请求设置 `x-claude-code-session-id: <id>`。
