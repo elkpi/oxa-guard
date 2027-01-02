@@ -546,3 +546,98 @@ fn upstream_supports_websockets_defaults_false_and_parses() {
     .unwrap();
     assert!(cfg.upstreams["magpie"].supports_websockets);
 }
+
+#[test]
+fn codex_catalog_defaults_enabled_and_configurable() {
+    let default_cfg: Config = toml::from_str(
+        r#"
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+[[routes]]
+name = "models"
+match = { path_prefix = "/v1/models" }
+action = "passthrough"
+upstream = "magpie"
+"#,
+    )
+    .unwrap();
+    assert!(default_cfg.codex_catalog_inject);
+    assert_eq!(default_cfg.codex_catalog_model, "codex-auto-review");
+
+    let config: Config = toml::from_str(
+        r#"
+codex_catalog_inject = false
+codex_catalog_model = "my-reviewer"
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+[[routes]]
+name = "models"
+match = { path_prefix = "/v1/models" }
+action = "passthrough"
+upstream = "magpie"
+"#,
+    )
+    .unwrap();
+    assert!(!config.codex_catalog_inject);
+    assert_eq!(config.codex_catalog_model, "my-reviewer");
+}
+
+#[test]
+fn codex_catalog_config_load_and_validation() {
+    let dir = std::env::temp_dir().join(format!(
+        "oxa-guard-codex-catalog-config-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let good_path = dir.join("good.toml");
+    std::fs::write(
+        &good_path,
+        r#"
+codex_catalog_inject = true
+codex_catalog_model = "custom-review-model"
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+[[routes]]
+name = "models"
+match = { path_prefix = "/v1/models" }
+action = "passthrough"
+upstream = "magpie"
+"#,
+    )
+    .unwrap();
+    let loaded = Config::load(&good_path).unwrap();
+    assert!(loaded.codex_catalog_inject);
+    assert_eq!(loaded.codex_catalog_model, "custom-review-model");
+    assert!(
+        loaded.ignored_fields.is_empty(),
+        "unexpected ignored: {:?}",
+        loaded.ignored_fields
+    );
+
+    let bad_path = dir.join("bad.toml");
+    std::fs::write(
+        &bad_path,
+        r#"
+codex_catalog_model = "   "
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+[[routes]]
+name = "models"
+match = { path_prefix = "/v1/models" }
+action = "passthrough"
+upstream = "magpie"
+"#,
+    )
+    .unwrap();
+    assert!(Config::load(&bad_path).is_err());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

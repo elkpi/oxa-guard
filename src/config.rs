@@ -25,6 +25,12 @@ pub struct Config {
     pub guards: GuardsConfig,
     #[serde(default)]
     pub classifiers: BTreeMap<String, ClassifierConfig>,
+    /// Inject the Codex review model into Codex model catalog responses in memory.
+    #[serde(default = "default_codex_catalog_inject")]
+    pub codex_catalog_inject: bool,
+    /// Model slug injected into Codex model catalog responses for auto review.
+    #[serde(default = "default_codex_catalog_model")]
+    pub codex_catalog_model: String,
     /// Unknown configuration field paths ignored during `Config::load`.
     #[serde(skip)]
     pub ignored_fields: Vec<String>,
@@ -337,6 +343,11 @@ impl Config {
                 "logging.session_id_prefix must not contain control characters".to_string(),
             ));
         }
+        if self.codex_catalog_inject && self.codex_catalog_model.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "codex_catalog_model must not be empty".to_string(),
+            ));
+        }
         if self.upstreams.is_empty() {
             return Err(ConfigError::Validation(
                 "at least one upstream is required".to_string(),
@@ -498,6 +509,14 @@ fn default_stream_idle_timeout() -> Duration {
 
 fn default_shutdown_grace() -> Duration {
     Duration::from_secs(10)
+}
+
+fn default_codex_catalog_inject() -> bool {
+    true
+}
+
+fn default_codex_catalog_model() -> String {
+    "codex-auto-review".to_string()
 }
 
 fn default_log_level() -> String {

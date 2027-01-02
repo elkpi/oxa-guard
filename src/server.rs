@@ -12,7 +12,7 @@ use axum::{Json, Router};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
-use http::{HeaderMap, StatusCode};
+use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::json;
 use tokio::sync::{Notify, watch};
@@ -509,6 +509,18 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
 
     let started = std::time::Instant::now();
     let response = async move {
+        if state.config.codex_catalog_inject
+            && is_codex_catalog_request(&parts.method, &path, &parts.uri, &parts.headers)
+        {
+            return handle_codex_catalog(
+                &state,
+                &parts.headers,
+                parts.uri.query(),
+                &route,
+            )
+            .await;
+        }
+
         let source_face = infer_face(&path);
         let mut original_model: Option<String> = None;
         let mut restore_response_model = false;
@@ -732,6 +744,171 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
     );
 
     response
+}
+
+fn is_codex_catalog_request(
+    method: &Method,
+    path: &str,
+    uri: &http::Uri,
+    headers: &HeaderMap,
+) -> bool {
+    if method != Method::GET || !(path == "/v1/models" || path.ends_with("/v1/models")) {
+        return false;
+    }
+    let has_client_version = uri.query().is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "client_version")
+    });
+    let has_codex_originator = headers
+        .get("originator")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("codex"));
+    has_client_version || has_codex_originator
+}
+
+fn codex_catalog_model_entry(
+    model: &str,
+    shell_type: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    json!({
+        "slug": model,
+        "display_name": model,
+        "description": "Automatic approval review model",
+        "default_reasoning_level": "low",
+        "supported_reasoning_levels": [
+            {"effort": "low", "description": "Fast responses with lighter reasoning"},
+            {"effort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}
+        ],
+        "shell_type": shell_type.cloned().unwrap_or_else(|| json!("shell_command")),
+        "visibility": "hide",
+        "supported_in_api": true,
+        "priority": 43,
+        "support_verbosity": false,
+        "truncation_policy": {"mode": "tokens", "limit": 10000},
+        "experimental_supported_tools": []
+    })
+}
+
+fn inject_codex_review_model(value: &serde_json::Value, model: &str) -> serde_json::Value {
+    let mut object = value.as_object().cloned().unwrap_or_default();
+    let mut models: Vec<serde_json::Value> = object
+        .remove("models")
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let shell_type = models
+        .first()
+        .and_then(|entry| entry.get("shell_type"))
+        .cloned();
+    let already_present = models
+        .iter()
+        .any(|entry| entry.get("slug").and_then(serde_json::Value::as_str) == Some(model));
+    if !already_present {
+        models.push(codex_catalog_model_entry(model, shell_type.as_ref()));
+    }
+    object.insert("models".to_string(), serde_json::Value::Array(models));
+    serde_json::Value::Object(object)
+}
+
+async fn handle_codex_catalog(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: Option<&str>,
+    route: &crate::config::RouteConfig,
+) -> Response {
+    let upstream = match state.proxy.fetch_codex_catalog(route, headers, query).await {
+        Ok(upstream) => upstream,
+        Err(error) => {
+            state.metrics.errors_total.inc();
+            tracing::warn!(%error, route = %route.name, "upstream codex catalog request failed");
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream model catalog request failed",
+            );
+        }
+    };
+
+    let status = upstream.status();
+    let response_headers = upstream.headers().clone();
+    if !status.is_success() {
+        let headers = filter_response_headers(&response_headers);
+        let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+        *response.status_mut() = status;
+        *response.headers_mut() = headers;
+        return response;
+    }
+
+    let bytes = match read_limited_bytes(upstream, state.config.server.max_body_bytes).await {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            state.metrics.errors_total.inc();
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "upstream model catalog response too large",
+            );
+        }
+        Err(_) => {
+            state.metrics.errors_total.inc();
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "failed to read upstream model catalog",
+            );
+        }
+    };
+    let parsed: serde_json::Value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(value) if value.is_object() => value,
+        _ => {
+            state.metrics.errors_total.inc();
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "upstream model catalog is not a JSON object",
+            );
+        }
+    };
+    let injected = inject_codex_review_model(&parsed, &state.config.codex_catalog_model);
+    let encoded = match serde_json::to_vec(&injected) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            state.metrics.errors_total.inc();
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "failed to encode model catalog response",
+            );
+        }
+    };
+
+    let mut filtered = filter_response_headers(&response_headers);
+    for name in [
+        "content-length",
+        "content-encoding",
+        "etag",
+        "transfer-encoding",
+    ] {
+        filtered.remove(name);
+    }
+    filtered.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    Response::builder()
+        .status(StatusCode::OK)
+        .body(Body::from(encoded))
+        .map(|mut response| {
+            *response.headers_mut() = filtered;
+            response
+        })
+        .unwrap_or_else(|_| {
+            error_response(StatusCode::BAD_GATEWAY, "failed to build catalog response")
+        })
+}
+
+async fn read_limited_bytes(
+    mut upstream: reqwest::Response,
+    limit: usize,
+) -> Result<Option<Bytes>, reqwest::Error> {
+    let mut buffer = BytesMut::new();
+    while let Some(chunk) = upstream.chunk().await? {
+        if buffer.len().saturating_add(chunk.len()) > limit {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(Some(buffer.freeze()))
 }
 
 async fn apply_claude_guard(

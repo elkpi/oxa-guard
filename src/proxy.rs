@@ -68,6 +68,32 @@ impl Proxy {
         Ok(response)
     }
 
+    pub async fn fetch_codex_catalog(
+        &self,
+        route: &RouteConfig,
+        client_headers: &HeaderMap,
+        query: Option<&str>,
+    ) -> Result<reqwest::Response, ProxyError> {
+        let upstream = self
+            .upstreams
+            .get(&route.upstream)
+            .ok_or_else(|| ProxyError::UnknownUpstream(route.upstream.clone()))?;
+        let mut url = upstream.base_url.clone();
+        url.set_path(route.rewrite_path.as_deref().unwrap_or("/v1/codex/models"));
+        url.set_query(query);
+
+        let mut headers = filter_request_headers(client_headers);
+        // Gateway parses the catalog JSON in memory, so request uncompressed upstream bytes.
+        headers.remove("accept-encoding");
+        apply_upstream_auth(&mut headers, upstream);
+
+        let mut builder = self.client.request(reqwest::Method::GET, url);
+        for (name, value) in &headers {
+            builder = builder.header(name, value);
+        }
+        Ok(builder.send().await?)
+    }
+
     pub async fn forward_upstream(
         &self,
         req: Request<Body>,
