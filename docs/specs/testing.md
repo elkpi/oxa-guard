@@ -58,3 +58,19 @@ M0 的目标是**确认协议细节**，不是写大量代码。
 抓包记录放在 `docs/captures/`，必须脱敏：不保留 Authorization、Cookie、完整 cwd/home、token、密钥、用户路径。抓包只用于设计确认，不进入生产配置。
 
 **M0 通过条件**：以上 8 项至少完成 6 项，且 Claude / Codex / dsh 的识别字段有实测依据；否则不进入 M1 大规模实现。
+
+## 7. 覆盖率与增量（diff）覆盖率
+
+- 工具链：只使用 Rust 官方组件（`rustc -C instrument-coverage` + rustup `llvm-tools-preview` 中的 `llvm-profdata` / `llvm-cov`）与 Python 3 标准库，不依赖 `cargo-llvm-cov` / `tarpaulin` 等第三方工具。首次需执行 `rustup component add llvm-tools-preview`（默认源较慢时可设 `RUSTUP_DIST_SERVER=https://mirrors.ustc.edu.cn/rust-static` 镜像加速）。
+- 本地脚本：`scripts/diff-coverage.sh`（内部调用 `scripts/diff_coverage.py`），统计口径为 **`src/**/*.rs` 在 `git diff -U0` 新增/修改行与 LCOV 插桩行（`DA`）的交集**中，被执行次数 > 0 的行占比（`tests/`、注释、空行等不计入分母；无变更可执行行时视为通过）。测试本身失败时不计算覆盖率，直接失败退出。
+- 常用命令：
+  - 未提交改动增量覆盖率（默认 `BASE_REF=HEAD`、门槛 80%）：`./scripts/diff-coverage.sh`
+  - 分支相对 `origin/main` 的增量覆盖率（内部取 `git merge-base`，包含基准之后的已提交与未提交改动）：`./scripts/diff-coverage.sh origin/main`
+  - 自定义门槛：`COVERAGE_MIN=90 ./scripts/diff-coverage.sh origin/main`（`COVERAGE_MIN=0` 只报告不拦截）
+  - 跨轮累积（增量合并）覆盖率：`COVERAGE_NO_CLEAN=1 ./scripts/diff-coverage.sh`（默认每轮清空旧 `.profraw` 重算）
+  - 不改动代码、只调门槛或基准重算（不重跑测试）：`python3 scripts/diff_coverage.py --lcov target/coverage/coverage.lcov origin/main --min 85`
+- 编译与磁盘配置：
+  - 默认 `CARGO_INCREMENTAL=0`、`CARGO_PROFILE_DEV_DEBUG=0`（LLVM covmap 自带行号映射，关闭 DWARF debuginfo 可显著减小插桩二进制体积；可用同名环境变量覆盖）；
+  - `COVERAGE_TARGET_DIR` 指定插桩构建与 `.profraw` 目录（默认 `<repo>/target/coverage`，默认路径便于 CI 缓存）；若本机 `/data` 磁盘紧张，可设为 `/tmp/oxa-guard-cov` 使用 tmpfs（耗内存，用完需自行清理目录）。LCOV 报告固定写到 `<repo>/target/coverage/coverage.lcov`。
+- 产物位置：`<repo>/target/coverage/`（已在 `.gitignore` 的 `/target` 内），不影响日常 `cargo test` 编译缓存。
+- CI：`.github/workflows/ci.yml` 的 `diff-coverage` job 在 `ubuntu-latest` 上运行同一脚本：`pull_request` 基准为 `origin/${{ github.base_ref }}`，push 到 `main` 基准为 `github.event.before`（checkout 使用 `fetch-depth: 0`），默认门槛 `COVERAGE_MIN=80`；测试失败或增量覆盖率低于门槛时失败。
