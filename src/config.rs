@@ -31,6 +31,9 @@ pub struct Config {
     /// Model slug injected into Codex model catalog responses for auto review.
     #[serde(default = "default_codex_catalog_model")]
     pub codex_catalog_model: String,
+    /// Reviewer selection policy in model catalog responses: "gateway" or "upstream".
+    #[serde(default = "default_codex_catalog_reviewer_policy")]
+    pub codex_catalog_reviewer_policy: String,
     /// Optional override for the injected reviewer policy_template (default: bundled official policy).
     #[serde(default)]
     pub codex_catalog_policy_template: Option<String>,
@@ -372,6 +375,31 @@ impl Config {
                 }
             }
         }
+        if self.codex_catalog_reviewer_policy != "gateway"
+            && self.codex_catalog_reviewer_policy != "upstream"
+        {
+            return Err(ConfigError::Validation(
+                "codex_catalog_reviewer_policy must be \"gateway\" or \"upstream\"".to_string(),
+            ));
+        }
+        if self.codex_catalog_inject {
+            let has_reviewer_route = self
+                .routes
+                .iter()
+                .any(|route| route.guard.as_deref() == Some("codex_review"));
+            if has_reviewer_route
+                && !self.routes.iter().any(|route| {
+                    route.guard.as_deref() == Some("codex_review")
+                        && (route.match_.model.is_empty()
+                            || route.match_.model.contains(&self.codex_catalog_model))
+                })
+            {
+                return Err(ConfigError::Validation(format!(
+                    "codex_catalog_model \"{}\" is not matched by any codex_review route's match.model; add it to a codex_review route or change codex_catalog_model",
+                    self.codex_catalog_model
+                )));
+            }
+        }
         if self.upstreams.is_empty() {
             return Err(ConfigError::Validation(
                 "at least one upstream is required".to_string(),
@@ -541,6 +569,10 @@ fn default_codex_catalog_inject() -> bool {
 
 fn default_codex_catalog_model() -> String {
     "codex-auto-review".to_string()
+}
+
+fn default_codex_catalog_reviewer_policy() -> String {
+    "gateway".to_string()
 }
 
 fn default_log_level() -> String {

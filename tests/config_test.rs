@@ -689,3 +689,63 @@ upstream = "magpie"
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn codex_catalog_reviewer_policy_and_route_validation() {
+    fn parse_with(extra_top: &str, reviewer_route: &str) -> Config {
+        let text = format!(
+            r#"{extra_top}
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+[guards.codex_review]
+model = "gpt-luna"
+[[routes]]
+name = "models"
+match = {{ path_prefix = "/v1/models" }}
+action = "passthrough"
+upstream = "magpie"
+{reviewer_route}
+"#
+        );
+        toml::from_str(&text).unwrap()
+    }
+
+    let default_cfg = parse_with("", "");
+    assert_eq!(default_cfg.codex_catalog_reviewer_policy, "gateway");
+    default_cfg.validate().unwrap();
+
+    let upstream_policy = parse_with("codex_catalog_reviewer_policy = \"upstream\"", "");
+    assert_eq!(upstream_policy.codex_catalog_reviewer_policy, "upstream");
+    upstream_policy.validate().unwrap();
+
+    let bad_policy = parse_with("codex_catalog_reviewer_policy = \"bogus\"", "");
+    assert!(bad_policy.validate().is_err());
+
+    let unmatched = r#"
+[[routes]]
+name = "review"
+match = { model = ["codex-auto-review"] }
+action = "guard"
+guard = "codex_review"
+upstream = "magpie"
+"#;
+    let custom = parse_with("codex_catalog_model = \"custom/reviewer\"", unmatched);
+    assert!(custom.validate().is_err());
+
+    let matched = r#"
+[[routes]]
+name = "review"
+match = { model = ["codex-auto-review", "custom/reviewer"] }
+action = "guard"
+guard = "codex_review"
+upstream = "magpie"
+"#;
+    let custom_ok = parse_with("codex_catalog_model = \"custom/reviewer\"", matched);
+    custom_ok.validate().unwrap();
+
+    let custom_upstream_policy = parse_with(
+        "codex_catalog_model = \"custom/reviewer\"\ncodex_catalog_reviewer_policy = \"upstream\"",
+        unmatched,
+    );
+    assert!(custom_upstream_policy.validate().is_err());
+}

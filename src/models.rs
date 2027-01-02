@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 use axum::body::Body;
-use http::{HeaderMap, Method, StatusCode, header::CONTENT_TYPE};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, header::CONTENT_TYPE};
 use serde_json::{Map, Value, json};
 
 use crate::config::{Config, RouteConfig};
@@ -12,6 +12,8 @@ use crate::proxy::{Proxy, filter_response_headers, read_limited_body};
 use crate::server::error_response;
 
 const OFFICIAL_AUTO_REVIEW_JSON: &str = include_str!("assets/codex-auto-review-messages.json");
+const INVALID_CATALOG_MESSAGE: &str = "upstream model catalog invalid";
+const LEGACY_CATALOG_LIMIT_BYTES: usize = 1024 * 1024;
 
 fn default_auto_review() -> &'static Value {
     static CACHED: OnceLock<Value> = OnceLock::new();
@@ -45,8 +47,12 @@ pub(crate) fn is_codex_catalog_request(
     let has_codex_originator = headers
         .get("originator")
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().starts_with("codex"));
-    has_client_version || has_codex_originator
+        .is_some_and(|value| value.trim().to_ascii_lowercase().starts_with("codex"));
+    let has_codex_ua = headers
+        .get("user-agent")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("codex"));
+    has_codex_originator || (has_client_version && has_codex_ua)
 }
 
 fn build_review_entry(
@@ -90,54 +96,99 @@ fn build_review_entry(
     })
 }
 
-/// Injects the configured review model in place (consuming `value` to avoid copying large arrays).
-/// Returns `(catalog, added)` where `added` is true only when a new entry was appended.
+/// Injects/configures the review model in `models` in place (no large Vec cloning).
+/// Returns `(catalog, added_entry)` where `added_entry` is true only when a new model entry was appended.
 pub(crate) fn inject_codex_review_model(
     mut value: Value,
     config: &Config,
 ) -> Result<(Value, bool), &'static str> {
-    let object = value
-        .as_object_mut()
-        .ok_or("upstream model catalog is not a JSON object")?;
+    let object = value.as_object_mut().ok_or(INVALID_CATALOG_MESSAGE)?;
     let models = object
         .get_mut("models")
         .and_then(Value::as_array_mut)
-        .ok_or("upstream model catalog models field is not an array")?;
+        .ok_or(INVALID_CATALOG_MESSAGE)?;
 
-    if models.iter().any(|entry| {
-        entry.get("slug").and_then(Value::as_str) == Some(config.codex_catalog_model.as_str())
-    }) {
-        return Ok((value, false));
+    let model_name = config.codex_catalog_model.as_str();
+    let already_present = models
+        .iter()
+        .any(|entry| entry.get("slug").and_then(Value::as_str) == Some(model_name));
+
+    if !already_present {
+        let shell_type = models
+            .first()
+            .and_then(|entry| entry.get("shell_type"))
+            .cloned();
+        let instructions_template = models
+            .iter()
+            .find_map(|entry| {
+                let from_messages = entry
+                    .get("model_messages")
+                    .and_then(|m| m.get("instructions_template"))
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty());
+                let from_legacy = entry
+                    .get("base_instructions")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty());
+                from_messages.or(from_legacy)
+            })
+            .unwrap_or("You are Codex.")
+            .to_string();
+
+        models.push(build_review_entry(
+            model_name,
+            shell_type.as_ref(),
+            &instructions_template,
+            config,
+        ));
     }
 
-    let shell_type = models
-        .first()
-        .and_then(|entry| entry.get("shell_type"))
-        .cloned();
-    let instructions_template = models
-        .iter()
-        .find_map(|entry| {
-            let from_messages = entry
-                .get("model_messages")
-                .and_then(|m| m.get("instructions_template"))
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty());
-            let from_legacy = entry
-                .get("base_instructions")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty());
-            from_messages.or(from_legacy)
-        })
-        .unwrap_or("You are Codex.")
-        .to_string();
+    if config.codex_catalog_reviewer_policy == "gateway" {
+        for entry in models.iter_mut() {
+            let is_review_entry = entry.get("slug").and_then(Value::as_str) == Some(model_name);
+            if !is_review_entry && let Some(entry_obj) = entry.as_object_mut() {
+                entry_obj.insert("auto_review_model_override".to_string(), json!(model_name));
+            }
+        }
+    }
 
-    models.push(build_review_entry(
-        &config.codex_catalog_model,
-        shell_type.as_ref(),
-        &instructions_template,
-        config,
-    ));
-    Ok((value, true))
+    Ok((value, !already_present))
+}
+
+fn client_version_before_0_166(query: Option<&str>) -> bool {
+    let Some(query) = query else {
+        return false;
+    };
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        if key == "client_version" {
+            let mut parts = value.split('.');
+            let major = parts.next().and_then(|p| p.parse::<u32>().ok());
+            let minor = parts.next().and_then(|p| p.parse::<u32>().ok());
+            return matches!((major, minor), (Some(0), Some(minor)) if minor < 166);
+        }
+    }
+    false
+}
+
+fn trim_catalog_to_legacy_limit(value: &mut Value, model_name: &str, limit_bytes: usize) -> usize {
+    let mut removed = 0_usize;
+    while let Ok(bytes) = serde_json::to_vec(value) {
+        if bytes.len() <= limit_bytes {
+            break;
+        }
+        let Some(models) = value.get_mut("models").and_then(Value::as_array_mut) else {
+            break;
+        };
+        let Some(pos) = models
+            .iter()
+            .rposition(|entry| entry.get("slug").and_then(Value::as_str) != Some(model_name))
+        else {
+            break;
+        };
+        models.remove(pos);
+        removed += 1;
+    }
+    removed
 }
 
 pub(crate) async fn handle_codex_catalog(
@@ -198,13 +249,23 @@ pub(crate) async fn handle_codex_catalog(
             );
         }
     };
-    let (injected, added) = match inject_codex_review_model(parsed, config) {
+    let (mut injected, added) = match inject_codex_review_model(parsed, config) {
         Ok(result) => result,
-        Err(message) => {
+        Err(_) => {
             metrics.errors_total.inc();
-            return error_response(StatusCode::BAD_GATEWAY, message);
+            return error_response(StatusCode::BAD_GATEWAY, INVALID_CATALOG_MESSAGE);
         }
     };
+
+    let mut left_out = 0_usize;
+    if client_version_before_0_166(query) {
+        left_out = trim_catalog_to_legacy_limit(
+            &mut injected,
+            config.codex_catalog_model.as_str(),
+            LEGACY_CATALOG_LIMIT_BYTES,
+        );
+    }
+
     let model_count = injected
         .get("models")
         .and_then(Value::as_array)
@@ -236,19 +297,36 @@ pub(crate) async fn handle_codex_catalog(
         );
     }
 
+    let upstream_left_out = response_headers
+        .get("x-magpie-left-out")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let total_left_out = upstream_left_out.saturating_add(left_out);
+    if left_out > 0 {
+        tracing::info!(
+            model = %config.codex_catalog_model,
+            removed = left_out,
+            "trimmed model catalog to fit pre-0.166 client catalog size limit"
+        );
+    }
+
     let mut filtered = filter_response_headers(&response_headers);
     for name in [
         "content-length",
         "content-encoding",
         "etag",
         "transfer-encoding",
+        "x-magpie-left-out",
     ] {
         filtered.remove(name);
     }
-    filtered.insert(
-        CONTENT_TYPE,
-        http::HeaderValue::from_static("application/json"),
-    );
+    if total_left_out > 0
+        && let Ok(value) = HeaderValue::from_str(&total_left_out.to_string())
+    {
+        filtered.insert("x-magpie-left-out", value);
+    }
+    filtered.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     let mut response = axum::response::Response::new(Body::from(encoded));
     *response.status_mut() = StatusCode::OK;
     *response.headers_mut() = filtered;

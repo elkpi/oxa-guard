@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use oxa_guard::config::Config;
+use oxa_guard::proxy::Proxy;
 use oxa_guard::server::build_router;
 
 type SeenRequests = Arc<Mutex<Vec<(String, String, Option<String>, Option<String>)>>>;
@@ -74,14 +75,14 @@ async fn spawn_upstream(mode: &str) -> (SocketAddr, SeenRequests, tokio::task::J
                 return Response::builder()
                     .status(200)
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{\"data\":[{\"id\":\"auto/hy4\"}]}"#))
+                    .body(Body::from(r#"{"data":[{"id":"auto/hy4"}]}"#))
                     .unwrap();
             }
             if mode == "models_not_array" {
                 return Response::builder()
                     .status(200)
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{\"models\":\"nope\"}"#))
+                    .body(Body::from(r#"{"models":"nope"}"#))
                     .unwrap();
             }
             if mode == "bad_json" {
@@ -96,6 +97,18 @@ async fn spawn_upstream(mode: &str) -> (SocketAddr, SeenRequests, tokio::task::J
             let path = req.uri().path();
             if path.ends_with("/v1/codex/models") || path == "/custom/codex-catalog" {
                 let mut models = vec![model_entry("auto/hy4")];
+                if mode == "upstream_override" {
+                    models[0]["auto_review_model_override"] = json!("other/upstream-reviewer");
+                }
+                if mode == "large_models" {
+                    for i in 0..60 {
+                        let mut m = model_entry(&format!("large/model-{i}"));
+                        m["base_instructions"] = json!("x".repeat(18 * 1024));
+                        m["model_messages"] =
+                            json!({"instructions_template": "x".repeat(18 * 1024)});
+                        models.push(m);
+                    }
+                }
                 if mode == "already_present" {
                     let mut existing = model_entry("codex-auto-review");
                     existing["display_name"] = json!("Upstream Review");
@@ -254,6 +267,7 @@ async fn codex_catalog_model_is_configurable() {
     let gw = spawn_gateway(up, "codex_catalog_model = \"my-custom-reviewer\"", "").await;
     let response = reqwest::Client::new()
         .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .header("originator", "codex_exec")
         .send()
         .await
         .unwrap();
@@ -315,6 +329,7 @@ async fn codex_catalog_upstream_errors_and_custom_rewrite_path() {
     let gw = spawn_gateway(up, "", "").await;
     let response = reqwest::Client::new()
         .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .header("originator", "codex_exec")
         .send()
         .await
         .unwrap();
@@ -325,6 +340,7 @@ async fn codex_catalog_upstream_errors_and_custom_rewrite_path() {
     let gw = spawn_gateway(up, "", "").await;
     let response = reqwest::Client::new()
         .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .header("originator", "codex_exec")
         .send()
         .await
         .unwrap();
@@ -335,6 +351,7 @@ async fn codex_catalog_upstream_errors_and_custom_rewrite_path() {
     let gw = spawn_gateway(up, "", "rewrite_path = \"/custom/codex-catalog\"").await;
     let response = reqwest::Client::new()
         .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .header("originator", "codex_exec")
         .send()
         .await
         .unwrap();
@@ -373,6 +390,7 @@ async fn injected_model_includes_official_auto_review_policy_by_default() {
     let gw = spawn_gateway(up, "", "").await;
     let response = reqwest::Client::new()
         .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .header("originator", "codex_exec")
         .send()
         .await
         .unwrap();
@@ -410,6 +428,7 @@ async fn auto_review_policy_fields_can_be_overridden() {
     .await;
     let response = reqwest::Client::new()
         .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .header("originator", "codex_exec")
         .send()
         .await
         .unwrap();
@@ -439,6 +458,7 @@ async fn missing_or_invalid_models_array_returns_502() {
         let gw = spawn_gateway(up, "", "").await;
         let response = reqwest::Client::new()
             .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+            .header("originator", "codex_exec")
             .send()
             .await
             .unwrap();
@@ -460,7 +480,12 @@ async fn catalog_path_variants_trigger_injection() {
         format!("http://{gw}/v1/models/?client_version=0.180.0"),
         format!("http://{gw}/models?client_version=0.180.0"),
     ] {
-        let response = client.get(&url).send().await.unwrap();
+        let response = client
+            .get(&url)
+            .header("originator", "codex_exec")
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "url={url}");
         let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
         assert!(
@@ -477,10 +502,16 @@ async fn catalog_path_variants_trigger_injection() {
         .get(format!(
             "http://{gw}/v1/models-extra?client_version=0.180.0"
         ))
+        .header("originator", "codex_exec")
         .send()
         .await
         .unwrap();
-    let _ = response.status();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    assert!(
+        body.get("data").is_some(),
+        "/v1/models-extra must stay passthrough, got {body}"
+    );
 }
 
 #[tokio::test]
@@ -491,6 +522,7 @@ async fn injection_increments_metric_only_when_added() {
     let before = injection_metric(&client, gw).await;
     let _ = client
         .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .header("originator", "codex_exec")
         .send()
         .await
         .unwrap();
@@ -502,6 +534,7 @@ async fn injection_increments_metric_only_when_added() {
     let before2 = injection_metric(&client, gw2).await;
     let _ = client
         .get(format!("http://{gw2}/v1/models?client_version=0.180.0"))
+        .header("originator", "codex_exec")
         .send()
         .await
         .unwrap();
@@ -523,4 +556,198 @@ async fn injection_metric(client: &reqwest::Client, gw: std::net::SocketAddr) ->
         }
     }
     0
+}
+
+async fn spawn_gateway_custom(upstream_base: &str, extra_config: &str) -> SocketAddr {
+    let config_text = format!(
+        r#"{extra_config}
+
+[server]
+listen = "127.0.0.1:0"
+
+[upstreams.magpie]
+base_url = "{upstream_base}"
+api_key = "test-catalog-upstream-key"
+
+[[routes]]
+name = "models"
+priority = 10
+match = {{ path_prefix = "/v1/models" }}
+action = "passthrough"
+upstream = "magpie"
+"#
+    );
+    let config: Config = toml::from_str(&config_text).unwrap();
+    config.validate().unwrap();
+    let app = build_router(config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    addr
+}
+
+#[tokio::test]
+async fn gateway_policy_unifies_override_and_upstream_policy_keeps_it() {
+    let (up, _seen, _t) = spawn_upstream("upstream_override").await;
+    let gw = spawn_gateway(up, "", "").await;
+    let response = reqwest::Client::new()
+        .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .header("originator", "codex_exec")
+        .send()
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    let models = body["models"].as_array().unwrap();
+    let parent = models.iter().find(|m| m["slug"] == "auto/hy4").unwrap();
+    assert_eq!(parent["auto_review_model_override"], "codex-auto-review");
+    assert!(models.iter().any(|m| m["slug"] == "codex-auto-review"));
+
+    let (up2, _seen2, _t2) = spawn_upstream("upstream_override").await;
+    let gw2 = spawn_gateway(up2, "codex_catalog_reviewer_policy = \"upstream\"", "").await;
+    let response = reqwest::Client::new()
+        .get(format!("http://{gw2}/v1/models?client_version=0.180.0"))
+        .header("originator", "codex_exec")
+        .send()
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    let parent = body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["slug"] == "auto/hy4")
+        .unwrap();
+    assert_eq!(
+        parent["auto_review_model_override"],
+        "other/upstream-reviewer"
+    );
+}
+
+#[tokio::test]
+async fn catalog_query_preserves_base_url_query_when_client_has_none() {
+    let (up, seen, _t) = spawn_upstream("normal").await;
+    let gw = spawn_gateway_custom(&format!("http://{up}?base_scope=unit"), "").await;
+    let client = reqwest::Client::new();
+
+    let _ = client
+        .get(format!("http://{gw}/v1/models"))
+        .header("originator", "codex_exec")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seen.lock().await[0].1, "/v1/codex/models?base_scope=unit");
+
+    let _ = client
+        .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .header("originator", "codex_exec")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.lock().await[1].1,
+        "/v1/codex/models?client_version=0.180.0"
+    );
+}
+
+#[tokio::test]
+async fn codex_identity_required_for_catalog_injection() {
+    let (up, seen, _t) = spawn_upstream("normal").await;
+    let gw = spawn_gateway(up, "", "").await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .header("user-agent", "python-urllib/3.12")
+        .send()
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    assert!(
+        body.get("models").is_none(),
+        "must not inject for non-codex UA"
+    );
+
+    let response = client
+        .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .header("user-agent", "codex_exec/0.180.0")
+        .send()
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    assert!(
+        body.get("models").is_some(),
+        "codex UA with client_version must inject"
+    );
+    assert_eq!(seen.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn pre_0166_client_catalog_is_capped_below_one_mib() {
+    let (up, _seen, _t) = spawn_upstream("large_models").await;
+    let gw = spawn_gateway(up, "", "").await;
+    let client = reqwest::Client::new();
+
+    let response = client
+        .get(format!("http://{gw}/v1/models?client_version=0.165.0"))
+        .header("originator", "codex_exec")
+        .send()
+        .await
+        .unwrap();
+    let left_out: usize = response
+        .headers()
+        .get("x-magpie-left-out")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    assert!(left_out > 0, "expected left-out header for trimmed catalog");
+    let bytes = response.bytes().await.unwrap();
+    assert!(
+        bytes.len() <= 1024 * 1024,
+        "body {} exceeds 1 MiB",
+        bytes.len()
+    );
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let models = body["models"].as_array().unwrap();
+    assert_eq!(models.len(), 62 - left_out);
+    assert!(models.iter().any(|m| m["slug"] == "codex-auto-review"));
+
+    let response = client
+        .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .header("originator", "codex_exec")
+        .send()
+        .await
+        .unwrap();
+    assert!(response.headers().get("x-magpie-left-out").is_none());
+    let bytes = response.bytes().await.unwrap();
+    assert!(bytes.len() > 1024 * 1024);
+}
+
+#[tokio::test]
+async fn upstream_error_display_strips_url_query() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let config: Config = toml::from_str(&format!(
+        r#"
+[upstreams.magpie]
+base_url = "http://127.0.0.1:{dead_port}?token=sentinel_query_marker_xyz"
+[[routes]]
+name = "models"
+match = {{ path_prefix = "/v1/models" }}
+upstream = "magpie"
+"#
+    ))
+    .unwrap();
+    let proxy = Proxy::new(&config).unwrap();
+    let headers = http::HeaderMap::new();
+    let err = proxy
+        .fetch_codex_catalog(&config.routes[0], &headers, Some("client_version=0.180.0"))
+        .await
+        .unwrap_err();
+    let text = err.to_string();
+    assert!(
+        !text.contains("sentinel_query_marker_xyz"),
+        "error leaked query: {text}"
+    );
 }

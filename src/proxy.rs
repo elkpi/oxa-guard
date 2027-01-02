@@ -82,7 +82,9 @@ impl Proxy {
             .ok_or_else(|| ProxyError::UnknownUpstream(route.upstream.clone()))?;
         let mut url = upstream.base_url.clone();
         url.set_path(route.rewrite_path.as_deref().unwrap_or("/v1/codex/models"));
-        url.set_query(query);
+        if let Some(query) = query.filter(|q| !q.is_empty()) {
+            url.set_query(Some(query));
+        }
 
         let mut headers = filter_request_headers(client_headers);
         // Gateway parses the catalog JSON in memory, so request uncompressed upstream bytes.
@@ -93,7 +95,7 @@ impl Proxy {
         for (name, value) in &headers {
             builder = builder.header(name, value);
         }
-        Ok(builder.send().await?)
+        Ok(builder.send().await.map_err(reqwest::Error::without_url)?)
     }
 
     pub async fn forward_upstream(
@@ -121,7 +123,11 @@ impl Proxy {
             builder = builder.header(name, value);
         }
         let body = reqwest::Body::wrap_stream(body.into_data_stream());
-        Ok(builder.body(body).send().await?)
+        Ok(builder
+            .body(body)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?)
     }
 }
 
