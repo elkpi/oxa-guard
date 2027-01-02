@@ -134,8 +134,11 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
     };
     let route = route.clone();
 
-    let session_id = claude_safeguards::extract_session_id(&parts.headers, json_body.as_ref());
-    let session_id = session_id.as_deref().unwrap_or("-");
+    let raw_session_id = claude_safeguards::extract_session_id(&parts.headers, json_body.as_ref());
+    let session_id = log_session_id(
+        raw_session_id.as_deref(),
+        state.config.logging.session_id_prefix.as_deref(),
+    );
     let peer_ip = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -897,6 +900,16 @@ fn response_with_body(status: StatusCode, headers: HeaderMap, body: Body) -> Res
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
+}
+
+fn log_session_id(raw: Option<&str>, prefix: Option<&str>) -> String {
+    match raw {
+        Some(id) => match prefix {
+            Some(prefix) if !prefix.is_empty() => format!("{prefix}{id}"),
+            _ => id.to_string(),
+        },
+        None => "-".to_string(),
+    }
 }
 
 fn resolve_client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {

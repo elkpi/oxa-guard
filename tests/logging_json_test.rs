@@ -20,6 +20,7 @@ fn logging_config(dir: &Path) -> LoggingConfig {
         format: "json".to_string(),
         log_request_bodies: false,
         log_response_bodies: false,
+        session_id_prefix: None,
         file: Some(dir.join("oxa-guard.log")),
         rotation: LogRotation::Daily,
         max_file_size: None,

@@ -81,6 +81,9 @@ pub struct LoggingConfig {
     pub log_request_bodies: bool,
     #[serde(default)]
     pub log_response_bodies: bool,
+    /// Optional prefix for `session_id` in request logs; session headers stay unchanged.
+    #[serde(default)]
+    pub session_id_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -103,6 +106,7 @@ impl Default for LoggingConfig {
             max_log_files: default_max_log_files(),
             log_request_bodies: false,
             log_response_bodies: false,
+            session_id_prefix: None,
         }
     }
 }
@@ -311,6 +315,16 @@ impl Config {
         if self.logging.max_log_files == 0 {
             return Err(ConfigError::Validation(
                 "logging.max_log_files must be greater than 0".to_string(),
+            ));
+        }
+        if self
+            .logging
+            .session_id_prefix
+            .as_ref()
+            .is_some_and(|prefix| prefix.chars().any(char::is_control))
+        {
+            return Err(ConfigError::Validation(
+                "logging.session_id_prefix must not contain control characters".to_string(),
             ));
         }
         if self.upstreams.is_empty() {
