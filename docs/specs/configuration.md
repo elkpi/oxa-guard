@@ -28,6 +28,7 @@ path = "/metrics"
 
 [upstreams.magpie]
 base_url = "http://127.0.0.1:3425"
+supports_websockets = true            # 可选，默认 false；下游 Responses WS 时优先原生上游 WS，不支持则内部降级 HTTP/SSE
 # api_key = "sk-..."                 # 可选：配置后使用网关侧 AK 对接，不再透传客户端 AK；默认不配置则透传客户端认证头
 # [upstreams.magpie.headers]         # 可选：附加/覆盖发往该 upstream 的请求头（如自定义鉴权头）
 
@@ -142,11 +143,11 @@ upstream = "magpie"
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `listen` | `127.0.0.1:3426` | 监听地址；默认只监听 loopback |
-| `max_body_bytes` | 32 MiB | guarded 请求 body 上限，超过返回 413 |
+| `max_body_bytes` | 32 MiB | guarded 请求 body 上限，超过返回 413；也是 WS 单条消息与 HTTP 降级响应/请求 body 上限，WS 超限 Close `1009` |
 | `upstream_connect_timeout` | `10s` | 上游连接超时 |
 | `upstream_read_timeout` | `10m` | 上游响应头/读超时 |
-| `stream_idle_timeout` | `10m` | SSE 两个 chunk 之间的最大间隔 |
-| `shutdown_grace` | `10s` | 退出时等待在途请求的时间 |
+| `stream_idle_timeout` | `10m` | SSE 两个 chunk 或 WS 活动流数据消息之间的最大间隔 |
+| `shutdown_grace` | `10s` | 退出时等待在途请求/已升级 WS 连接关闭的时间；超时后 abort 剩余连接任务 |
 
 ### `[logging]`
 
@@ -171,6 +172,7 @@ upstream = "magpie"
 | `base_url` | 必填 | 上游基础 URL（仅来自配置，不接受请求中的绝对 URL） |
 | `api_key` | 未设置 | 可选；网关侧认证 AK。配置非空值后，所有经此 upstream 的代理请求先移除客户端的 `Authorization` / `x-api-key` / `api-key`，再写入本服务的 `Authorization: Bearer <api_key>` 和 `x-api-key: <api_key>`（兼容两类网关鉴权习惯）；未配置时不改变客户端认证头（原样透传）。分类器 `auth = "config"` 也使用此值 |
 | `headers` | `{}` | 可选字符串表；附加/覆盖发往该 upstream 的请求头。若表内包含认证头（`Authorization` / `x-api-key` / `api-key`，大小写不敏感）或已配置 `api_key`，会先移除客户端的这三类认证头再写入（客户端 AK 不会与网关 AK 混用）；非认证自定义头仅覆盖同名头或追加，不影响客户端认证透传。表内同名 header 最后写入，可覆盖 `api_key` 生成的默认头（如只想发 `x-api-key`，可不配 `api_key` 而只在此写 `x-api-key`） |
+| `supports_websockets` | `false` | 是否声明该 upstream 支持 Responses WebSocket。`true` 时下游 Responses WS 优先原生上游 WS，明确不支持状态（`426`/`404`/`405`/`501`）时网关内部降级 HttpSse；`false` 时直接 HttpSse（Codex 仍通过 WS 连接网关）。只影响下游 WS 路径，不影响普通 HTTP/SSE。详见 [websocket.md](websocket.md) |
 
 ### `[classifiers.<name>]`
 
