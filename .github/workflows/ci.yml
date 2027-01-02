@@ -84,6 +84,10 @@ jobs:
 
   diff-coverage:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      statuses: write
     steps:
       - uses: actions/checkout@v7
         with:
@@ -99,3 +103,8 @@ jobs:
           COVERAGE_MIN: "80"
           COVERAGE_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
         run: ./scripts/diff-coverage.sh "$COVERAGE_BASE"
+      - name: Publish coverage report to PR
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/diff_coverage.py --publish --repo-root "$GITHUB_WORKSPACE"
