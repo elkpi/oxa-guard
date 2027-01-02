@@ -916,6 +916,10 @@ fn resolve_client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {
     forwarded_for
         .or_else(real_ip)
         .or(peer_ip)
+        .map(|ip| match ip {
+            IpAddr::V6(v6) => v6.to_canonical(),
+            v4 => v4,
+        })
         .map(|ip| ip.to_string())
         .unwrap_or_else(|| "-".to_string())
 }
@@ -973,4 +977,23 @@ async fn shutdown_signal() {
 #[cfg(not(unix))]
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_ip_normalizes_ipv4_mapped_ipv6() {
+        let headers = HeaderMap::new();
+        let mapped: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert_eq!(resolve_client_ip(&headers, Some(mapped)), "127.0.0.1");
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "::ffff:203.0.113.7".parse().unwrap());
+        assert_eq!(resolve_client_ip(&headers, None), "203.0.113.7");
+
+        headers.insert("x-forwarded-for", "2001:db8::1".parse().unwrap());
+        assert_eq!(resolve_client_ip(&headers, None), "2001:db8::1");
+    }
 }
