@@ -182,6 +182,14 @@ async fn codex_catalog_inject_adds_default_model_and_fetches_codex_upstream() {
     assert_eq!(injected["shell_type"], "shell_command");
     assert!(injected["supported_reasoning_levels"].is_array());
     assert!(injected["truncation_policy"].is_object());
+    assert_eq!(
+        injected["base_instructions"].as_str(),
+        Some("You are a test model.")
+    );
+    assert_eq!(
+        injected["model_messages"]["instructions_template"].as_str(),
+        Some("You are a test model.")
+    );
 
     let recorded = seen.lock().await;
     assert_eq!(recorded.len(), 1);

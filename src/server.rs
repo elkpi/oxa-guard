@@ -768,11 +768,14 @@ fn is_codex_catalog_request(
 fn codex_catalog_model_entry(
     model: &str,
     shell_type: Option<&serde_json::Value>,
+    instructions_template: &str,
 ) -> serde_json::Value {
     json!({
         "slug": model,
         "display_name": model,
         "description": "Automatic approval review model",
+        "base_instructions": instructions_template,
+        "model_messages": {"instructions_template": instructions_template},
         "default_reasoning_level": "low",
         "supported_reasoning_levels": [
             {"effort": "low", "description": "Fast responses with lighter reasoning"},
@@ -798,11 +801,31 @@ fn inject_codex_review_model(value: &serde_json::Value, model: &str) -> serde_js
         .first()
         .and_then(|entry| entry.get("shell_type"))
         .cloned();
+    let instructions_template = models
+        .iter()
+        .find_map(|entry| {
+            let from_messages = entry
+                .get("model_messages")
+                .and_then(|m| m.get("instructions_template"))
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty());
+            let from_legacy = entry
+                .get("base_instructions")
+                .and_then(serde_json::Value::as_str)
+                .filter(|text| !text.is_empty());
+            from_messages.or(from_legacy)
+        })
+        .unwrap_or("You are Codex.")
+        .to_string();
     let already_present = models
         .iter()
         .any(|entry| entry.get("slug").and_then(serde_json::Value::as_str) == Some(model));
     if !already_present {
-        models.push(codex_catalog_model_entry(model, shell_type.as_ref()));
+        models.push(codex_catalog_model_entry(
+            model,
+            shell_type.as_ref(),
+            &instructions_template,
+        ));
     }
     object.insert("models".to_string(), serde_json::Value::Array(models));
     serde_json::Value::Object(object)

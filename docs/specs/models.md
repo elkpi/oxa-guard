@@ -34,7 +34,7 @@ codex_catalog_model = "codex-auto-review"  # 可选，默认 "codex-auto-review"
 - 上游返回 2xx：
   - 有界读取 body（上限 `server.max_body_bytes`），解析为 JSON；
   - 若 `models` 数组中已存在 `slug == codex_catalog_model` 的条目，保留上游原条目、不重复注入；
-  - 否则在 `models` 末尾注入一条模型描述（上游非 JSON 或缺少 `models` 数组时返回 `502` wrapped/openai error，不伪造目录）；
+  - 否则在 `models` 末尾注入一条模型描述（上游响应不是 JSON 对象时返回 `502`，不伪造目录）；
   - 序列化后返回 `200`，`Content-Type: application/json`；因 body 已被修改，移除上游 `etag`、`content-encoding`、`content-length`、`transfer-encoding` 等头。
 - 注入条目默认字段（以 `codex-auto-review` 为例）：
   - `slug` / `display_name`：`codex_catalog_model` 配置值；
@@ -43,7 +43,8 @@ codex_catalog_model = "codex-auto-review"  # 可选，默认 "codex-auto-review"
   - `default_reasoning_level`：`"low"`；
   - `supported_reasoning_levels`：包含 `low` 档位说明；
   - `shell_type`：优先取上游目录首个模型的 `shell_type`，缺失时为 `"shell_command"`；
-  - `priority`：`43`；`support_verbosity`：`false`；`truncation_policy`：`{"mode": "tokens", "limit": 10000}`；`experimental_supported_tools`：`[]`。
+  - `priority`：`43`；`support_verbosity`：`false`；`truncation_policy`：`{"mode": "tokens", "limit": 10000}`；`experimental_supported_tools`：`[]`；
+  - `base_instructions` 与 `model_messages.instructions_template`：取上游目录首个非空指令模板（优先 `model_messages.instructions_template`，其次 `base_instructions`），均缺失时使用默认非空指令字符串。Codex `ModelsResponse` 的自定义反序列化要求每个模型必须带其中之一，缺失会导致整张目录解码失败。
 
 ### 2.4 与 Codex 客户端配合
 
