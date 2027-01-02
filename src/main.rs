@@ -18,6 +18,7 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::load(&args.config)?;
 
     let _logging_guard = oxa_guard::logging::init(&config.logging)?;
+    config.log_ignored_fields();
 
     server::run(config).await
 }

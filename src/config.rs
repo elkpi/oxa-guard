@@ -3,14 +3,13 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
 use crate::route::{Action, Face, TargetFace};
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Config {
     #[serde(default)]
     pub server: ServerConfig,
@@ -26,10 +25,12 @@ pub struct Config {
     pub guards: GuardsConfig,
     #[serde(default)]
     pub classifiers: BTreeMap<String, ClassifierConfig>,
+    /// Unknown configuration field paths ignored during `Config::load`.
+    #[serde(skip)]
+    pub ignored_fields: Vec<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
     #[serde(default = "default_listen")]
     pub listen: SocketAddr,
@@ -58,8 +59,7 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LoggingConfig {
     #[serde(default = "default_log_level")]
     pub level: String,
@@ -86,7 +86,7 @@ pub struct LoggingConfig {
     pub session_id_prefix: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LogRotation {
     Minutely,
@@ -111,8 +111,7 @@ impl Default for LoggingConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MetricsConfig {
     #[serde(default = "default_metrics_enabled")]
     pub enabled: bool,
@@ -129,16 +128,14 @@ impl Default for MetricsConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UpstreamConfig {
     pub base_url: Url,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GuardsConfig {
     #[serde(default)]
     pub claude_safeguards: Option<ClaudeSafeguardsConfig>,
@@ -148,8 +145,7 @@ pub struct GuardsConfig {
     pub codex_review: Option<CodexReviewConfig>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ClaudeSafeguardsConfig {
     pub classifier: String,
     #[serde(default = "default_true")]
@@ -158,8 +154,7 @@ pub struct ClaudeSafeguardsConfig {
     pub strip_beta_header: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct DshReviewConfig {
     pub model: String,
     #[serde(default)]
@@ -170,8 +165,7 @@ pub struct DshReviewConfig {
     pub on_error: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CodexReviewConfig {
     pub model: String,
     #[serde(default)]
@@ -182,8 +176,7 @@ pub struct CodexReviewConfig {
     pub on_error: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ClassifierConfig {
     pub upstream: String,
     #[serde(default = "default_classifier_face")]
@@ -212,8 +205,7 @@ pub struct ClassifierConfig {
     pub policy_file: Option<PathBuf>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RouteConfig {
     pub name: String,
     #[serde(default = "default_priority")]
@@ -241,8 +233,7 @@ pub struct RouteConfig {
     pub on_error: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MatchConfig {
     #[serde(default)]
     pub path: Option<String>,
@@ -271,10 +262,23 @@ pub enum ConfigError {
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path)?;
+        let input: toml::Value = toml::from_str(&text)?;
         let mut config: Self = toml::from_str(&text)?;
         config.resolve_paths(path.parent());
         config.validate()?;
+        if let Ok(known) = toml::Value::try_from(&config) {
+            collect_unknown_fields(&input, &known, "", &mut config.ignored_fields);
+        }
         Ok(config)
+    }
+
+    /// Logs ignored unknown config fields as `WARN`.
+    ///
+    /// Call after logging initialization so the configured filter and writer apply.
+    pub fn log_ignored_fields(&self) {
+        for field in &self.ignored_fields {
+            tracing::warn!(field = %field, "unknown config field ignored");
+        }
     }
 
     fn resolve_paths(&mut self, base_dir: Option<&Path>) {
@@ -558,6 +562,39 @@ fn default_true() -> bool {
     true
 }
 
+fn collect_unknown_fields(
+    input: &toml::Value,
+    known: &toml::Value,
+    path: &str,
+    out: &mut Vec<String>,
+) {
+    match (input, known) {
+        (toml::Value::Table(input_table), toml::Value::Table(known_table)) => {
+            for (key, value) in input_table {
+                let child_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                match known_table.get(key) {
+                    Some(known_value) => {
+                        collect_unknown_fields(value, known_value, &child_path, out);
+                    }
+                    None => out.push(child_path),
+                }
+            }
+        }
+        (toml::Value::Array(input_items), toml::Value::Array(known_items)) => {
+            for (index, item) in input_items.iter().enumerate() {
+                if let Some(known_item) = known_items.get(index) {
+                    collect_unknown_fields(item, known_item, &format!("{path}[{index}]"), out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 fn default_on_error() -> String {
     "fail".to_string()
 }
@@ -584,4 +621,63 @@ fn default_tool_result_max_chars() -> usize {
 
 fn default_auth() -> String {
     "inherit".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn log_ignored_fields_emits_warn_lines() {
+        let dir =
+            std::env::temp_dir().join(format!("oxa-guard-config-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unknown-warn.toml");
+        std::fs::write(
+            &path,
+            r#"
+[logging]
+typo_level = "info"
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+"#,
+        )
+        .unwrap();
+        let config = Config::load(&path).unwrap();
+
+        let buf = SharedBuf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            config.log_ignored_fields();
+        });
+
+        let text = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("WARN"), "{text}");
+        assert!(text.contains("logging.typo_level"), "{text}");
+        assert!(text.contains("unknown"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

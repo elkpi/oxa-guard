@@ -1,10 +1,10 @@
 use http::{HeaderMap, Method};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{MatchConfig, RouteConfig};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Face {
     #[serde(rename = "anthropic_messages")]
     AnthropicMessages,
@@ -14,7 +14,7 @@ pub enum Face {
     OpenAiChatCompletions,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     #[default]
@@ -22,7 +22,7 @@ pub enum Action {
     Guard,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 pub enum TargetFace {
     #[default]
     #[serde(rename = "same")]
