@@ -9,4 +9,5 @@ pub mod proxy;
 pub mod route;
 pub mod server;
 pub mod sse;
+pub mod websocket;
 pub mod wire;
