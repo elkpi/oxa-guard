@@ -192,8 +192,6 @@ upstream = "magpie"
 ## 3. 配置校验
 
 启动时拒绝：
-
-- 未知字段；
 - 重复 route 名；
 - 未知 `upstream` / `guard` / `classifier` 引用；
 - `action = "guard"` 但未指定 `guard`；
@@ -203,6 +201,8 @@ upstream = "magpie"
 - `logging.rotation` 不在 `minutely` / `hourly` / `daily`；
 - `logging.file` 为空字符串、`logging.max_file_size` 为 0 或格式非法、`logging.max_log_files = 0`；
 - `logging.session_id_prefix` 包含换行符等控制字符。
+
+**未知字段处理**：所有配置表（含 `routes` / `routes.match` / `upstreams.*` / `classifiers.*` 等嵌套表）遇到不认识的字段不再拒绝启动，而是忽略该字段，并在日志初始化完成后逐条输出 `WARN` 日志（消息 `unknown config field ignored`，字段 `field` 为完整路径，如 `logging.unknown_log`、`routes[0].match.unknown_match`、`upstreams.magpie.foo`），便于排查配置拼写错误。已知字段的类型错误或非法取值仍按上表拒绝启动；若 `logging.level` 过滤级别高于 `warn`（如 `error`），按日志过滤规则不输出该 warning。
 
 ## 4. 环境变量
 
