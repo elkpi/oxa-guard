@@ -543,50 +543,23 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
             };
 
             match route.guard.as_deref() {
-                Some("dsh_review") => {
-                    let Some(config) = state.config.guards.dsh_review.as_ref() else {
-                        state.metrics.errors_total.inc();
-                        return error_response(
-                            StatusCode::BAD_GATEWAY,
-                            "missing dsh_review config",
-                        );
-                    };
-                    match guards::dsh_review::rewrite(config, face, bytes) {
-                        Ok(rewrite) => {
+                Some(guard_name @ ("dsh_review" | "codex_review")) => {
+                    match guards::rewrite_review_request(&state.config.guards, guard_name, face, bytes) {
+                        Ok(Some(rewrite)) => {
                             original_model = rewrite.original_model;
                             restore_response_model = rewrite.restore_response_model;
                             body_bytes = Some(Bytes::from(rewrite.body));
                         }
-                        Err(error) if config.on_error == "passthrough" => {
-                            tracing::warn!(%error, route = %route.name, "dsh_review rewrite failed; passing through");
+                        Ok(None) => {
+                            state.metrics.errors_total.inc();
+                            return error_response(StatusCode::BAD_GATEWAY, "unknown review guard");
+                        }
+                        Err(error) if error.is_passthrough() => {
+                            tracing::warn!(%error, route = %route.name, guard = guard_name, "review rewrite failed; passing through");
                         }
                         Err(error) => {
                             state.metrics.errors_total.inc();
-                            tracing::warn!(%error, route = %route.name, "dsh_review rewrite failed");
-                            return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
-                        }
-                    }
-                }
-                Some("codex_review") => {
-                    let Some(config) = state.config.guards.codex_review.as_ref() else {
-                        state.metrics.errors_total.inc();
-                        return error_response(
-                            StatusCode::BAD_GATEWAY,
-                            "missing codex_review config",
-                        );
-                    };
-                    match guards::codex_review::rewrite(config, face, bytes) {
-                        Ok(rewrite) => {
-                            original_model = rewrite.original_model;
-                            restore_response_model = rewrite.restore_response_model;
-                            body_bytes = Some(Bytes::from(rewrite.body));
-                        }
-                        Err(error) if config.on_error == "passthrough" => {
-                            tracing::warn!(%error, route = %route.name, "codex_review rewrite failed; passing through");
-                        }
-                        Err(error) => {
-                            state.metrics.errors_total.inc();
-                            tracing::warn!(%error, route = %route.name, "codex_review rewrite failed");
+                            tracing::warn!(%error, route = %route.name, guard = guard_name, "review rewrite failed");
                             return error_response(StatusCode::BAD_GATEWAY, &error.to_string());
                         }
                     }

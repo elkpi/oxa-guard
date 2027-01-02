@@ -1,5 +1,7 @@
 mod common;
 
+use common::recv_timeout;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -359,13 +361,6 @@ fn native_processor(port: u16) -> CreateProcessor {
         None,
         headers,
     )
-}
-
-async fn recv_timeout(peer: &mut common::ScriptedPeerHandle) -> WsMessage {
-    tokio::time::timeout(Duration::from_secs(2), peer.next())
-        .await
-        .unwrap()
-        .unwrap()
 }
 
 #[tokio::test]

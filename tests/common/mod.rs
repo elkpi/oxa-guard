@@ -399,3 +399,24 @@ fn server_frame(opcode: u8, fin: bool, payload: &[u8]) -> Vec<u8> {
     output.extend_from_slice(payload);
     output
 }
+
+pub async fn recv_timeout(peer: &mut ScriptedPeerHandle) -> WsMessage {
+    tokio::time::timeout(std::time::Duration::from_secs(2), peer.next())
+        .await
+        .expect("timed out waiting for message")
+        .expect("scripted peer outgoing closed")
+}
+
+pub fn text_json(message: &WsMessage) -> serde_json::Value {
+    match message {
+        WsMessage::Text(bytes) => serde_json::from_slice(bytes).unwrap(),
+        other => panic!("expected text message, got {other:?}"),
+    }
+}
+
+pub fn close_code(message: &WsMessage) -> Option<u16> {
+    match message {
+        WsMessage::Close(Some(close)) => Some(close.code),
+        _ => None,
+    }
+}

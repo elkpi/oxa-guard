@@ -166,78 +166,42 @@ impl CreateProcessor {
         };
         let mut outbound = raw;
         if route.action == Action::Guard {
-            match route.guard.as_deref() {
-                Some("codex_review") => {
-                    let Some(guard_config) = self.config.guards.codex_review.as_ref() else {
-                        return Err(WsRequestError::new(
-                            StatusCode::BAD_GATEWAY,
-                            "guard_error",
-                            "missing codex_review config",
-                        ));
+            let Some(guard_name) = route.guard.as_deref() else {
+                return Err(WsRequestError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "guard_error",
+                    "guard route missing guard name",
+                ));
+            };
+            match guards::rewrite_review_request(
+                &self.config.guards,
+                guard_name,
+                Face::OpenAiResponses,
+                &outbound,
+            ) {
+                Ok(Some(rewrite)) => {
+                    let original_model = rewrite.original_model;
+                    response = ResponseRewrite {
+                        restore: rewrite.restore_response_model && original_model.is_some(),
+                        original_model,
                     };
-                    match guards::codex_review::rewrite(
-                        guard_config,
-                        Face::OpenAiResponses,
-                        &outbound,
-                    ) {
-                        Ok(rewrite) => {
-                            let original_model = rewrite.original_model;
-                            response = ResponseRewrite {
-                                restore: rewrite.restore_response_model && original_model.is_some(),
-                                original_model,
-                            };
-                            outbound = Bytes::from(rewrite.body);
-                        }
-                        Err(error) if guard_config.on_error == "passthrough" => {
-                            tracing::warn!(%error, route = %route.name, "codex_review rewrite failed; passing through");
-                        }
-                        Err(error) => {
-                            return Err(WsRequestError::new(
-                                StatusCode::BAD_GATEWAY,
-                                "guard_failed",
-                                error.to_string(),
-                            ));
-                        }
-                    }
+                    outbound = Bytes::from(rewrite.body);
                 }
-                Some("dsh_review") => {
-                    let Some(guard_config) = self.config.guards.dsh_review.as_ref() else {
-                        return Err(WsRequestError::new(
-                            StatusCode::BAD_GATEWAY,
-                            "guard_error",
-                            "missing dsh_review config",
-                        ));
-                    };
-                    match guards::dsh_review::rewrite(
-                        guard_config,
-                        Face::OpenAiResponses,
-                        &outbound,
-                    ) {
-                        Ok(rewrite) => {
-                            let original_model = rewrite.original_model;
-                            response = ResponseRewrite {
-                                restore: rewrite.restore_response_model && original_model.is_some(),
-                                original_model,
-                            };
-                            outbound = Bytes::from(rewrite.body);
-                        }
-                        Err(error) if guard_config.on_error == "passthrough" => {
-                            tracing::warn!(%error, route = %route.name, "dsh_review rewrite failed; passing through");
-                        }
-                        Err(error) => {
-                            return Err(WsRequestError::new(
-                                StatusCode::BAD_GATEWAY,
-                                "guard_failed",
-                                error.to_string(),
-                            ));
-                        }
-                    }
-                }
-                _ => {
+                Ok(None) => {
                     return Err(WsRequestError::new(
                         StatusCode::BAD_GATEWAY,
                         "unsupported_guard",
                         "websocket route uses an unsupported guard",
+                    ));
+                }
+                Err(error) if error.is_passthrough() => {
+                    tracing::warn!(%error, route = %route.name, guard = guard_name, "review rewrite failed; passing through");
+                }
+                Err(error) => {
+                    return Err(WsRequestError::new(
+                        StatusCode::BAD_GATEWAY,
+                        error.code(),
+                        error.to_string(),
                     ));
                 }
             }

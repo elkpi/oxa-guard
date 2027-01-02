@@ -1,5 +1,7 @@
 mod common;
 
+use common::{close_code, recv_timeout, text_json};
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -688,27 +690,6 @@ async fn spawn_sse_streaming(
     }));
     let (port, task) = spawn_mock(app).await;
     (port, requests, cancel, tx, task)
-}
-
-async fn recv_timeout(peer: &mut common::ScriptedPeerHandle) -> WsMessage {
-    tokio::time::timeout(Duration::from_secs(2), peer.next())
-        .await
-        .expect("timed out waiting for message")
-        .expect("peer closed")
-}
-
-fn text_json(message: &WsMessage) -> Value {
-    match message {
-        WsMessage::Text(bytes) => serde_json::from_slice(bytes).unwrap(),
-        other => panic!("expected text message, got {other:?}"),
-    }
-}
-
-fn close_code(message: &WsMessage) -> Option<u16> {
-    match message {
-        WsMessage::Close(Some(close)) => Some(close.code),
-        _ => None,
-    }
 }
 
 fn spawn_http_connection(

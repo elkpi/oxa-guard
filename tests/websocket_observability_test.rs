@@ -1,5 +1,7 @@
 mod common;
 
+use common::{recv_timeout, text_json};
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,9 +14,9 @@ use oxa_guard::logging;
 use oxa_guard::metrics::Metrics;
 use oxa_guard::route::{RequestMeta, RouteMatcher};
 use oxa_guard::server::{ConnectionTracker, build_router_with_tracker};
-use oxa_guard::websocket::{CreateProcessor, WsMessage};
+use oxa_guard::websocket::CreateProcessor;
 use oxa_guard::websocket_native::run_native_connection;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::watch;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
@@ -59,20 +61,6 @@ upstream = "magpie"
         None,
         headers,
     )
-}
-
-async fn recv_timeout(peer: &mut common::ScriptedPeerHandle) -> WsMessage {
-    tokio::time::timeout(Duration::from_secs(2), peer.next())
-        .await
-        .unwrap()
-        .unwrap()
-}
-
-fn text_json(message: WsMessage) -> Value {
-    match message {
-        WsMessage::Text(bytes) => serde_json::from_slice(&bytes).unwrap(),
-        other => panic!("expected text, got {other:?}"),
-    }
 }
 
 #[test]
@@ -154,7 +142,7 @@ async fn logical_request_duration_ends_on_terminal() {
         })))
         .await;
     assert_eq!(
-        text_json(recv_timeout(&mut downstream_handle).await)["type"],
+        text_json(&recv_timeout(&mut downstream_handle).await)["type"],
         "response.created"
     );
     let before_terminal = metrics.encode();
@@ -169,7 +157,7 @@ async fn logical_request_duration_ends_on_terminal() {
         })))
         .await;
     assert_eq!(
-        text_json(recv_timeout(&mut downstream_handle).await)["type"],
+        text_json(&recv_timeout(&mut downstream_handle).await)["type"],
         "response.completed"
     );
     let text = metrics.encode();

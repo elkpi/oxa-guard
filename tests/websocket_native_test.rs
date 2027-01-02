@@ -1,5 +1,7 @@
 mod common;
 
+use common::{close_code, recv_timeout, text_json};
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -354,27 +356,6 @@ fn spawn_native_state() -> (
         shutdown_rx,
     ));
     (downstream_handle, upstream_handle, shutdown_tx, task)
-}
-
-async fn recv_timeout(peer: &mut common::ScriptedPeerHandle) -> WsMessage {
-    tokio::time::timeout(Duration::from_secs(2), peer.next())
-        .await
-        .expect("timed out waiting for scripted message")
-        .expect("scripted peer outgoing closed")
-}
-
-fn text_json(message: &WsMessage) -> serde_json::Value {
-    match message {
-        WsMessage::Text(bytes) => serde_json::from_slice(bytes).unwrap(),
-        other => panic!("expected text message, got {other:?}"),
-    }
-}
-
-fn close_code(message: &WsMessage) -> Option<u16> {
-    match message {
-        WsMessage::Close(Some(close)) => Some(close.code),
-        _ => None,
-    }
 }
 
 async fn close_and_join(
