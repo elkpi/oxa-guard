@@ -74,3 +74,7 @@ M0 的目标是**确认协议细节**，不是写大量代码。
   - `COVERAGE_TARGET_DIR` 指定插桩构建与 `.profraw` 目录（默认 `<repo>/target/coverage`，默认路径便于 CI 缓存）；若本机 `/data` 磁盘紧张，可设为 `/tmp/oxa-guard-cov` 使用 tmpfs（耗内存，用完需自行清理目录）。LCOV 报告固定写到 `<repo>/target/coverage/coverage.lcov`。
 - 产物位置：`<repo>/target/coverage/`（已在 `.gitignore` 的 `/target` 内），不影响日常 `cargo test` 编译缓存。
 - CI：`.github/workflows/ci.yml` 的 `diff-coverage` job 在 `ubuntu-latest` 上运行同一脚本：`pull_request` 基准为 `origin/${{ github.base_ref }}`，push 到 `main` 基准为 `github.event.before`（checkout 使用 `fetch-depth: 0`），默认门槛 `COVERAGE_MIN=80`；测试失败或增量覆盖率低于门槛时失败。
+- PR 页面展示：脚本每次生成 `target/coverage/report.json` 与 `report.md`（并追加到 `$GITHUB_STEP_SUMMARY`），随后 `Publish coverage report to PR` 步骤（`if: always()`，调 `scripts/diff_coverage.py --publish`）完成：
+  - 在 PR Conversation 评论区发布/原地更新一条固定报告（隐藏标记 `<!-- oxa-guard-diff-coverage -->` 识别，Markdown 表格列出合计覆盖率、门槛、分文件覆盖率与未覆盖行号），门槛未达标也会先发布评论再让 job 失败；
+  - 通过 Commit Status API 上报 context 为 `diff-coverage-report` 的状态，`description` 直接显示在 PR 底部 checks 列表（如 `增量覆盖率 91.16%（165/181），门槛 80.00%`），状态为 `success` / `failure`（按门槛结果），点击跳转本次运行 Summary 页表格；
+  - job 最小权限：`contents: read`、`pull-requests: write`、`statuses: write`；上报仅通过标准库 `urllib` 调 GitHub REST API；无报告（测试/构建提前失败）或无权限（如 fork 只读 token）时跳过/告警且不改变真实测试与门槛判定。
