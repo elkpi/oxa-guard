@@ -20,6 +20,7 @@ rotation = "daily"                   # minutely | hourly | daily（本地时区�
 max_log_files = 30                   # 最多保留的日志文件数（含当前文件）
 log_request_bodies = false           # 默认 false；即使 true 也脱敏
 log_response_bodies = false
+# session_id_prefix = "node-a:"      # 可选；日志中 session_id 的前缀，默认不配置则与原始 session_id 一致
 
 [metrics]
 enabled = true
@@ -157,6 +158,7 @@ upstream = "magpie"
 | `max_log_files` | `30` | 最多保留的日志文件数上限（含当前文件，>0）；超出时删除最旧文件 |
 | `log_request_bodies` | `false` | 默认关闭；即使开启也会脱敏 |
 | `log_response_bodies` | `false` | 默认关闭；即使开启也会脱敏 |
+| `session_id_prefix` | 未设置 | 可选字符串；仅给日志中的 `session_id` 字段加前缀（如 `"node-a:"` 时日志记为 `node-a:<session_id>`），默认不配置或为空字符串时与原始 `session_id` 完全一致；请求内所有日志（含 `request completed`、`warn`）均生效；无会话时的占位符 `-` 不加前缀；只影响日志展示，不影响上游透传或分类器的会话 header；不允许包含控制字符 |
 
 设置 `file` 后，实际日志文件按 `rotation` 粒度以本地时间命名（`<basename>_<时间>.<ext>`）：`minutely` 为 `<YYYY-MM-DD-HH-MM>`，`hourly` 为 `<YYYY-MM-DD-HH>`，`daily` 为 `<YYYY-MM-DD>`（例如 `oxa-guard_2027-01-01-19.log`）。配置的 `file` 路径（例如 `oxa-guard.log`）是指向当前实际文件的软链接，轮转时自动更新；同一周期内因大小上限多次轮转时追加 `.restart-NNNN`（例如 `oxa-guard_2027-01-01-19.restart-0001.log`）。文件以追加方式打开，重启后继续写入当前周期文件。写入先缓冲、周期 flush，进程正常退出时立即 flush。文件大小判断在下一条日志写入前进行，因此单文件最多超出 `max_file_size` 一条日志。文件中的 `text` 输出不含 ANSI 颜色转义（stdout 保持终端着色）。
 
@@ -199,7 +201,8 @@ upstream = "magpie"
 - 循环引用（classifier upstream 指向本网关自身）；
 - `policy` 与 `policy_file` 同时设置、`policy` 为空、`policy_file` 不可读或内容为空；
 - `logging.rotation` 不在 `minutely` / `hourly` / `daily`；
-- `logging.file` 为空字符串、`logging.max_file_size` 为 0 或格式非法、`logging.max_log_files = 0`。
+- `logging.file` 为空字符串、`logging.max_file_size` 为 0 或格式非法、`logging.max_log_files = 0`；
+- `logging.session_id_prefix` 包含换行符等控制字符。
 
 ## 4. 环境变量
 
