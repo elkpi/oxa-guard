@@ -97,11 +97,11 @@ impl ConnectionTracker {
         F: Future<Output = ()> + Send + 'static,
     {
         self.inner.active.fetch_add(1, Ordering::SeqCst);
-        let inner = Arc::clone(&self.inner);
+        let guard = TrackerGuard {
+            inner: Arc::clone(&self.inner),
+        };
         let handle = tokio::spawn(async move {
-            let _guard = TrackerGuard {
-                inner: Arc::clone(&inner),
-            };
+            let _guard = guard;
             if !run_guarded_task(future).await {
                 tracing::error!("websocket connection task panicked");
             }
@@ -116,7 +116,7 @@ impl ConnectionTracker {
     }
 
     pub fn close_all(&self) {
-        let _ = self.inner.shutdown_tx.send(true);
+        self.inner.shutdown_tx.send_replace(true);
     }
 
     pub fn abort_all(&self) {
@@ -331,9 +331,18 @@ async fn handle_websocket_upgrade(state: AppState, req: Request) -> Response {
                     task_tracker.track(
                         async move {
                             tracing::info!("websocket connection started");
-                            let result =
-                                run_native_connection(peer, upstream, processor, metrics, shutdown)
-                                    .await;
+                            let result = run_ws_connection_guarded(
+                                &metrics,
+                                "native_ws",
+                                run_native_connection(
+                                    peer,
+                                    upstream,
+                                    processor,
+                                    metrics.clone(),
+                                    shutdown,
+                                ),
+                            )
+                            .await;
                             log_connection_closed(&result);
                         }
                         .instrument(span),
@@ -417,7 +426,12 @@ fn start_http_websocket(
         task_tracker.track(
             async move {
                 tracing::info!("websocket connection started");
-                let result = run_http_connection(peer, processor, proxy, metrics, shutdown).await;
+                let result = run_ws_connection_guarded(
+                    &metrics,
+                    "http_sse",
+                    run_http_connection(peer, processor, proxy, metrics.clone(), shutdown),
+                )
+                .await;
                 log_connection_closed(&result);
             }
             .instrument(span),
@@ -729,6 +743,27 @@ async fn proxy_handler_inner(state: AppState, req: Request) -> Response {
     );
 
     response
+}
+
+async fn run_ws_connection_guarded<F>(
+    metrics: &Metrics,
+    transport: &str,
+    future: F,
+) -> Result<(), WsConnectionError>
+where
+    F: Future<Output = Result<(), WsConnectionError>>,
+{
+    match AssertUnwindSafe(future).catch_unwind().await {
+        Ok(result) => result,
+        Err(_) => {
+            metrics.errors_total.inc();
+            metrics.record_websocket_connection(transport, "error");
+            metrics.record_websocket_error("protocol");
+            Err(WsConnectionError::Protocol(
+                "websocket connection task panicked".to_string(),
+            ))
+        }
+    }
 }
 
 async fn run_guarded_task<F>(future: F) -> bool
@@ -1485,5 +1520,54 @@ mod connection_panic_tests {
         tokio::time::timeout(Duration::from_secs(2), tracker.wait_empty())
             .await
             .expect("tracker must reach empty even when a tracked future panics");
+    }
+
+    #[test]
+    fn close_all_persists_shutdown_for_late_subscribers() {
+        let tracker = ConnectionTracker::new();
+        tracker.close_all();
+        assert!(
+            *tracker.shutdown_receiver().borrow(),
+            "late subscriber must see shutdown=true"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn abort_before_first_poll_releases_tracker_active() {
+        for poll_first in [false, true] {
+            let tracker = ConnectionTracker::new();
+            tracker.track(std::future::pending::<()>());
+            if poll_first {
+                tokio::task::yield_now().await;
+            }
+            tracker.abort_all();
+            tokio::time::timeout(Duration::from_secs(1), tracker.wait_empty())
+                .await
+                .unwrap_or_else(|_| panic!("wait_empty timed out (poll_first={poll_first})"));
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_connection_panic_records_error_metrics_and_ended_log() {
+        let metrics = Metrics::new();
+        let result = run_ws_connection_guarded(&metrics, "native_ws", async {
+            panic!("payload-marker-should-be-captured");
+            #[allow(unreachable_code)]
+            Ok(())
+        })
+        .await;
+        assert!(matches!(result, Err(WsConnectionError::Protocol(_))));
+        let text = metrics.encode();
+        assert!(
+            text.contains(
+                "oxa_guard_websocket_connections_total{transport=\"native_ws\",outcome=\"error\"} 1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("oxa_guard_websocket_errors_total{reason=\"protocol\"} 1"),
+            "{text}"
+        );
+        assert_eq!(metrics.errors_total.get(), 1);
     }
 }
