@@ -1,7 +1,8 @@
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -68,9 +69,12 @@ pub async fn run(config: Config) -> anyhow::Result<()> {
     let router = build_router(config);
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "oxa-guard listening");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
     Ok(())
 }
 
@@ -132,11 +136,17 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
 
     let session_id = claude_safeguards::extract_session_id(&parts.headers, json_body.as_ref());
     let session_id = session_id.as_deref().unwrap_or("-");
+    let peer_ip = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connect_info| connect_info.0.ip());
+    let client_ip = resolve_client_ip(&parts.headers, peer_ip);
     // Use ERROR so the span stays enabled when the filter is set to warn/error
     // and request-scoped warnings still carry the session id.
     let request_span = tracing::error_span!(
         "request",
         session_id = %session_id,
+        client_ip = %client_ip,
         route = %route.name,
         method = %parts.method,
         path = %path,
@@ -887,6 +897,27 @@ fn response_with_body(status: StatusCode, headers: HeaderMap, body: Body) -> Res
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     response
+}
+
+fn resolve_client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {
+    let forwarded_for = headers
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
+        .and_then(|token| token.parse::<IpAddr>().ok());
+    let real_ip = || {
+        headers
+            .get("x-real-ip")
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .and_then(|value| value.parse::<IpAddr>().ok())
+    };
+    forwarded_for
+        .or_else(real_ip)
+        .or(peer_ip)
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "-".to_string())
 }
 
 fn is_llm_path(path: &str) -> bool {
