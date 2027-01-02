@@ -1,17 +1,22 @@
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
-use http::header::CONTENT_TYPE;
+use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::json;
+use tokio::sync::{Notify, watch};
+use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument;
 
@@ -25,6 +30,9 @@ use crate::protocol::{self, StreamDecoder, StreamEncoder};
 use crate::proxy::{Proxy, filter_response_headers};
 use crate::route::{Action, Face, RequestMeta, RouteMatcher, infer_face};
 use crate::sse::{SseParser, encode_frame};
+use crate::websocket::{AxumPeer, CreateProcessor};
+use crate::websocket_http::run_http_connection;
+use crate::websocket_native::{NativeConnect, connect_native, run_native_connection};
 use crate::wire;
 
 #[derive(Clone)]
@@ -34,7 +42,111 @@ struct AppState {
     proxy: Arc<Proxy>,
     classifier: Arc<Classifier>,
     metrics: Arc<Metrics>,
+    tracker: ConnectionTracker,
 }
+
+#[derive(Clone)]
+pub struct ConnectionTracker {
+    inner: Arc<TrackerInner>,
+}
+
+struct TrackerInner {
+    shutdown_tx: watch::Sender<bool>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    active: AtomicUsize,
+    notify: Notify,
+}
+
+struct TrackerGuard {
+    inner: Arc<TrackerInner>,
+}
+
+impl Drop for TrackerGuard {
+    fn drop(&mut self) {
+        let remaining = self
+            .inner
+            .active
+            .fetch_sub(1, Ordering::SeqCst)
+            .saturating_sub(1);
+        if remaining == 0 {
+            self.inner.notify.notify_one();
+        }
+    }
+}
+
+impl ConnectionTracker {
+    pub fn new() -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
+            inner: Arc::new(TrackerInner {
+                shutdown_tx,
+                tasks: Mutex::new(Vec::new()),
+                active: AtomicUsize::new(0),
+                notify: Notify::new(),
+            }),
+        }
+    }
+
+    pub fn shutdown_receiver(&self) -> watch::Receiver<bool> {
+        self.inner.shutdown_tx.subscribe()
+    }
+
+    pub fn track<F>(&self, future: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.inner.active.fetch_add(1, Ordering::SeqCst);
+        let inner = Arc::clone(&self.inner);
+        let handle = tokio::spawn(async move {
+            let _guard = TrackerGuard {
+                inner: Arc::clone(&inner),
+            };
+            future.await;
+        });
+        let mut tasks = self
+            .inner
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(handle);
+    }
+
+    pub fn close_all(&self) {
+        let _ = self.inner.shutdown_tx.send(true);
+    }
+
+    pub fn abort_all(&self) {
+        let tasks: Vec<_> = {
+            let mut tasks = self
+                .inner
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tasks.drain(..).collect()
+        };
+        for task in tasks {
+            task.abort();
+        }
+    }
+
+    pub async fn wait_empty(&self) {
+        loop {
+            if self.inner.active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            self.inner.notify.notified().await;
+        }
+    }
+}
+
+impl Default for ConnectionTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static WS_CONNECTION_SEQUENCE: AtomicUsize = AtomicUsize::new(1);
 
 struct ClaudeGuardContext {
     classifier: String,
@@ -45,6 +157,10 @@ struct ClaudeGuardContext {
 }
 
 pub fn build_router(config: Config) -> Router {
+    build_router_with_tracker(config, ConnectionTracker::new())
+}
+
+pub fn build_router_with_tracker(config: Config, tracker: ConnectionTracker) -> Router {
     let matcher = RouteMatcher::new(config.routes.clone());
     let proxy = Proxy::new(&config).expect("validated config must build a proxy client");
     let classifier = Classifier::new(&config).expect("validated config must build a classifier");
@@ -54,6 +170,7 @@ pub fn build_router(config: Config) -> Router {
         proxy: Arc::new(proxy),
         classifier: Arc::new(classifier),
         metrics: Arc::new(Metrics::new()),
+        tracker,
     };
 
     Router::new()
@@ -66,16 +183,248 @@ pub fn build_router(config: Config) -> Router {
 
 pub async fn run(config: Config) -> anyhow::Result<()> {
     let listen = config.server.listen;
-    let router = build_router(config);
+    let shutdown_grace = config.server.shutdown_grace;
+    let tracker = ConnectionTracker::new();
+    let router = build_router_with_tracker(config, tracker.clone());
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "oxa-guard listening");
+    let tracker_for_shutdown = tracker.clone();
     axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        tracker_for_shutdown.close_all();
+    })
     .await?;
+    if tokio::time::timeout(shutdown_grace, tracker.wait_empty())
+        .await
+        .is_err()
+    {
+        tracker.abort_all();
+    }
     Ok(())
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    let upgrade = headers
+        .get("upgrade")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    let connection = headers
+        .get_all("connection")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    upgrade && connection
+}
+
+fn websocket_connection_span(
+    connection_id: usize,
+    session_id: &str,
+    client_ip: &str,
+    path: &str,
+    upstream: &str,
+    transport: &'static str,
+) -> tracing::Span {
+    tracing::info_span!(
+        "websocket_connection",
+        connection_id,
+        session_id = %session_id,
+        client_ip = %client_ip,
+        path = %path,
+        upstream = %upstream,
+        transport
+    )
+}
+
+async fn handle_websocket_upgrade(state: AppState, req: Request) -> Response {
+    state.metrics.requests_total.inc();
+    let (mut parts, _body) = req.into_parts();
+    let path = parts.uri.path().to_string();
+    let query = parts.uri.query().map(str::to_string);
+    let method = parts.method.clone();
+    let headers = parts.headers.clone();
+    let peer_ip = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connect_info| connect_info.0.ip());
+    let client_ip = resolve_client_ip(&headers, peer_ip);
+    let raw_session_id = claude_safeguards::extract_session_id(&headers, None);
+    let session_id = log_session_id(
+        raw_session_id.as_deref(),
+        state.config.logging.session_id_prefix.as_deref(),
+    );
+    let connection_id = WS_CONNECTION_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let plan_path = match query.as_deref() {
+        Some(query) if !query.is_empty() => format!("{path}?{query}"),
+        _ => path.clone(),
+    };
+    let meta = RequestMeta {
+        method: &method,
+        path: &plan_path,
+        headers: &headers,
+        body: None,
+    };
+    let plan = match state.matcher.plan_websocket(&state.config.upstreams, &meta) {
+        Ok(plan) => plan,
+        Err(error) => {
+            state.metrics.errors_total.inc();
+            state
+                .metrics
+                .record_websocket_connection("none", "rejected");
+            state.metrics.record_websocket_error("handshake");
+            tracing::warn!(%error, path = %path, "websocket upgrade rejected");
+            return error_response(StatusCode::UPGRADE_REQUIRED, "websocket route unavailable");
+        }
+    };
+    let ws = match WebSocketUpgrade::from_request_parts(&mut parts, &()).await {
+        Ok(ws) => ws,
+        Err(rejection) => {
+            state.metrics.errors_total.inc();
+            state
+                .metrics
+                .record_websocket_connection("none", "rejected");
+            return rejection.into_response();
+        }
+    };
+    let max_body_bytes = state.config.server.max_body_bytes;
+    let ws = ws
+        .max_message_size(max_body_bytes)
+        .max_frame_size(max_body_bytes);
+    let upstream_name = plan.key.upstream.clone();
+    let processor = CreateProcessor::new(
+        state.config.clone(),
+        state.matcher.clone(),
+        plan.clone(),
+        method,
+        path.clone(),
+        query,
+        headers,
+    );
+    if plan.upstream.supports_websockets {
+        match connect_native(&state.config.server, &plan, processor.headers()).await {
+            Ok(NativeConnect::Upgraded(upstream)) => {
+                let upstream = *upstream;
+                let upstream_headers = upstream.response_headers().clone();
+                let advertised_limit = upstream.max_message_bytes(max_body_bytes);
+                let tracker = state.tracker.clone();
+                let metrics = state.metrics.clone();
+                let span = websocket_connection_span(
+                    connection_id,
+                    &session_id,
+                    &client_ip,
+                    &path,
+                    &upstream_name,
+                    "native_ws",
+                );
+                let mut response = ws.on_upgrade(move |socket| async move {
+                    let peer = AxumPeer::new(socket);
+                    let shutdown = tracker.shutdown_receiver();
+                    let task_tracker = tracker.clone();
+                    task_tracker.track(
+                        async move {
+                            tracing::info!("websocket connection started");
+                            let _ =
+                                run_native_connection(peer, upstream, processor, metrics, shutdown)
+                                    .await;
+                            tracing::info!("websocket connection closed");
+                        }
+                        .instrument(span),
+                    );
+                });
+                for (name, value) in upstream_headers.iter() {
+                    if name.as_str() != "content-length" {
+                        response.headers_mut().insert(name.clone(), value.clone());
+                    }
+                }
+                if let Ok(value) = HeaderValue::from_str(&advertised_limit.to_string()) {
+                    response.headers_mut().insert(
+                        HeaderName::from_static("x-codex-websocket-max-message-bytes"),
+                        value,
+                    );
+                }
+                response
+            }
+            Ok(NativeConnect::Fallback(_)) => {
+                state
+                    .metrics
+                    .record_websocket_fallback("unsupported_status");
+                let span = websocket_connection_span(
+                    connection_id,
+                    &session_id,
+                    &client_ip,
+                    &path,
+                    &upstream_name,
+                    "http_sse",
+                );
+                start_http_websocket(state, ws, processor, max_body_bytes, span)
+            }
+            Ok(NativeConnect::Reject(response)) => {
+                state
+                    .metrics
+                    .record_websocket_connection("native_ws", "rejected");
+                response
+            }
+            Err(error) => {
+                state.metrics.errors_total.inc();
+                state
+                    .metrics
+                    .record_websocket_connection("native_ws", "error");
+                state.metrics.record_websocket_error("handshake");
+                tracing::warn!(%error, "upstream websocket connection failed");
+                error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream websocket connection failed",
+                )
+            }
+        }
+    } else {
+        state.metrics.record_websocket_fallback("disabled");
+        let span = websocket_connection_span(
+            connection_id,
+            &session_id,
+            &client_ip,
+            &path,
+            &upstream_name,
+            "http_sse",
+        );
+        start_http_websocket(state, ws, processor, max_body_bytes, span)
+    }
+}
+
+fn start_http_websocket(
+    state: AppState,
+    ws: WebSocketUpgrade,
+    processor: CreateProcessor,
+    max_body_bytes: usize,
+    span: tracing::Span,
+) -> Response {
+    let tracker = state.tracker.clone();
+    let metrics = state.metrics.clone();
+    let proxy = state.proxy.clone();
+    let mut response = ws.on_upgrade(move |socket| async move {
+        let peer = AxumPeer::new(socket);
+        let shutdown = tracker.shutdown_receiver();
+        let task_tracker = tracker.clone();
+        task_tracker.track(
+            async move {
+                tracing::info!("websocket connection started");
+                let _ = run_http_connection(peer, processor, proxy, metrics, shutdown).await;
+                tracing::info!("websocket connection closed");
+            }
+            .instrument(span),
+        );
+    });
+    if let Ok(value) = HeaderValue::from_str(&max_body_bytes.to_string()) {
+        response.headers_mut().insert(
+            HeaderName::from_static("x-codex-websocket-max-message-bytes"),
+            value,
+        );
+    }
+    response
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -95,6 +444,9 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response {
+    if is_websocket_upgrade(req.headers()) {
+        return handle_websocket_upgrade(state, req).await;
+    }
     state.metrics.requests_total.inc();
 
     let (mut parts, body) = req.into_parts();
