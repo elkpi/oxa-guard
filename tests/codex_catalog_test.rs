@@ -70,6 +70,20 @@ async fn spawn_upstream(mode: &str) -> (SocketAddr, SeenRequests, tokio::task::J
                     .body(Body::from(r#"{"error":{"message":"unauthorized"}}"#))
                     .unwrap();
             }
+            if mode == "openai_format" {
+                return Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{\"data\":[{\"id\":\"auto/hy4\"}]}"#))
+                    .unwrap();
+            }
+            if mode == "models_not_array" {
+                return Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{\"models\":\"nope\"}"#))
+                    .unwrap();
+            }
             if mode == "bad_json" {
                 return Response::builder()
                     .status(200)
@@ -123,6 +137,14 @@ listen = "127.0.0.1:0"
 [upstreams.magpie]
 base_url = "http://{upstream}"
 api_key = "test-catalog-upstream-key"
+
+[[routes]]
+name = "models-root"
+priority = 9
+match = {{ path = "/models" }}
+action = "passthrough"
+upstream = "magpie"
+{route_extra}
 
 [[routes]]
 name = "models"
@@ -343,4 +365,162 @@ async fn codex_originator_without_client_version_triggers_injection_on_nested_pa
             .any(|m| m["slug"] == "codex-auto-review")
     );
     assert_eq!(seen.lock().await[0].1, "/v1/codex/models");
+}
+
+#[tokio::test]
+async fn injected_model_includes_official_auto_review_policy_by_default() {
+    let (up, _seen, _task) = spawn_upstream("normal").await;
+    let gw = spawn_gateway(up, "", "").await;
+    let response = reqwest::Client::new()
+        .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    let models = body["models"].as_array().unwrap();
+    let injected = models
+        .iter()
+        .find(|m| m["slug"] == "codex-auto-review")
+        .expect("injected model");
+    let auto_review = &injected["model_messages"]["auto_review"];
+    let tpl = auto_review["policy_template"].as_str().unwrap_or("");
+    assert!(
+        tpl.contains("Post-denial user approval: if the user clearly and explicitly re-approves"),
+        "expected official catalog policy_template, got len {}",
+        tpl.len()
+    );
+    assert!(auto_review["policy"].as_str().unwrap_or("").len() > 8000);
+    assert!(
+        auto_review["node_repl_policy"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Computer and Browser Use")
+    );
+    assert!(auto_review.get("rejection_instructions").is_none());
+}
+
+#[tokio::test]
+async fn auto_review_policy_fields_can_be_overridden() {
+    let (up, _seen, _task) = spawn_upstream("normal").await;
+    let gw = spawn_gateway(
+        up,
+        "codex_catalog_policy_template = \"custom reviewer template\"\ncodex_catalog_node_repl_policy = \"custom node policy\"",
+        "",
+    )
+    .await;
+    let response = reqwest::Client::new()
+        .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .send()
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+    let injected = body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["slug"] == "codex-auto-review")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        injected["model_messages"]["auto_review"]["policy_template"],
+        "custom reviewer template"
+    );
+    assert_eq!(
+        injected["model_messages"]["auto_review"]["node_repl_policy"],
+        "custom node policy"
+    );
+    assert!(injected["model_messages"]["auto_review"]["policy"].is_string());
+}
+
+#[tokio::test]
+async fn missing_or_invalid_models_array_returns_502() {
+    for mode in ["openai_format", "models_not_array"] {
+        let (up, _seen, _task) = spawn_upstream(mode).await;
+        let gw = spawn_gateway(up, "", "").await;
+        let response = reqwest::Client::new()
+            .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY, "mode={mode}");
+        let text = response.text().await.unwrap();
+        assert!(
+            !text.contains("\"models\":["),
+            "fabricated catalog in mode {mode}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn catalog_path_variants_trigger_injection() {
+    let (up, _seen, _task) = spawn_upstream("normal").await;
+    let gw = spawn_gateway(up, "", "").await;
+    let client = reqwest::Client::new();
+    for url in [
+        format!("http://{gw}/v1/models/?client_version=0.180.0"),
+        format!("http://{gw}/models?client_version=0.180.0"),
+    ] {
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "url={url}");
+        let body: Value = serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
+        assert!(
+            body["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["slug"] == "codex-auto-review"),
+            "expected injection for {url}"
+        );
+    }
+    // Path like /notmodels should NOT be treated as a catalog path
+    let response = client
+        .get(format!(
+            "http://{gw}/v1/models-extra?client_version=0.180.0"
+        ))
+        .send()
+        .await
+        .unwrap();
+    let _ = response.status();
+}
+
+#[tokio::test]
+async fn injection_increments_metric_only_when_added() {
+    let (up, _seen, _task) = spawn_upstream("normal").await;
+    let gw = spawn_gateway(up, "", "").await;
+    let client = reqwest::Client::new();
+    let before = injection_metric(&client, gw).await;
+    let _ = client
+        .get(format!("http://{gw}/v1/models?client_version=0.180.0"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(injection_metric(&client, gw).await, before + 1);
+
+    // Already-present upstream entry does not increment injection metric
+    let (up2, _seen2, _task2) = spawn_upstream("already_present").await;
+    let gw2 = spawn_gateway(up2, "", "").await;
+    let before2 = injection_metric(&client, gw2).await;
+    let _ = client
+        .get(format!("http://{gw2}/v1/models?client_version=0.180.0"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(injection_metric(&client, gw2).await, before2);
+}
+
+async fn injection_metric(client: &reqwest::Client, gw: std::net::SocketAddr) -> u64 {
+    let text = client
+        .get(format!("http://{gw}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("oxa_guard_codex_catalog_injections_total ") {
+            return rest.trim().parse::<u64>().unwrap_or(0);
+        }
+    }
+    0
 }

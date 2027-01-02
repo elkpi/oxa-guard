@@ -639,5 +639,53 @@ upstream = "magpie"
     .unwrap();
     assert!(Config::load(&bad_path).is_err());
 
+    let override_path = dir.join("override.toml");
+    std::fs::write(
+        &override_path,
+        r#"
+codex_catalog_policy_template = "custom template"
+codex_catalog_node_repl_policy = "custom node policy"
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+[[routes]]
+name = "models"
+match = { path_prefix = "/v1/models" }
+action = "passthrough"
+upstream = "magpie"
+"#,
+    )
+    .unwrap();
+    let loaded = Config::load(&override_path).unwrap();
+    assert_eq!(
+        loaded.codex_catalog_policy_template.as_deref(),
+        Some("custom template")
+    );
+    assert_eq!(
+        loaded.codex_catalog_node_repl_policy.as_deref(),
+        Some("custom node policy")
+    );
+    assert!(loaded.ignored_fields.is_empty());
+
+    let bad_tpl_path = dir.join("bad-tpl.toml");
+    std::fs::write(
+        &bad_tpl_path,
+        r#"
+codex_catalog_policy_template = "   "
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+[[routes]]
+name = "models"
+match = { path_prefix = "/v1/models" }
+action = "passthrough"
+upstream = "magpie"
+"#,
+    )
+    .unwrap();
+    assert!(Config::load(&bad_tpl_path).is_err());
+
     std::fs::remove_dir_all(&dir).unwrap();
 }

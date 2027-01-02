@@ -3,6 +3,7 @@ pub mod config;
 pub mod guards;
 pub mod logging;
 pub mod metrics;
+pub mod models;
 pub mod pipeline;
 pub mod protocol;
 pub mod proxy;

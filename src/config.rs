@@ -31,6 +31,12 @@ pub struct Config {
     /// Model slug injected into Codex model catalog responses for auto review.
     #[serde(default = "default_codex_catalog_model")]
     pub codex_catalog_model: String,
+    /// Optional override for the injected reviewer policy_template (default: bundled official policy).
+    #[serde(default)]
+    pub codex_catalog_policy_template: Option<String>,
+    /// Optional override for the injected reviewer node_repl_policy (default: bundled official policy).
+    #[serde(default)]
+    pub codex_catalog_node_repl_policy: Option<String>,
     /// Unknown configuration field paths ignored during `Config::load`.
     #[serde(skip)]
     pub ignored_fields: Vec<String>,
@@ -343,10 +349,28 @@ impl Config {
                 "logging.session_id_prefix must not contain control characters".to_string(),
             ));
         }
-        if self.codex_catalog_inject && self.codex_catalog_model.trim().is_empty() {
-            return Err(ConfigError::Validation(
-                "codex_catalog_model must not be empty".to_string(),
-            ));
+        if self.codex_catalog_inject {
+            if self.codex_catalog_model.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "codex_catalog_model must not be empty".to_string(),
+                ));
+            }
+            for (name, value) in [
+                (
+                    "codex_catalog_policy_template",
+                    &self.codex_catalog_policy_template,
+                ),
+                (
+                    "codex_catalog_node_repl_policy",
+                    &self.codex_catalog_node_repl_policy,
+                ),
+            ] {
+                if value.as_deref().is_some_and(|text| text.trim().is_empty()) {
+                    return Err(ConfigError::Validation(format!(
+                        "{name} must not be empty or whitespace"
+                    )));
+                }
+            }
         }
         if self.upstreams.is_empty() {
             return Err(ConfigError::Validation(

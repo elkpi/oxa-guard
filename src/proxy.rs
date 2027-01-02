@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::Request;
+use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt;
 use http::HeaderMap;
 use http::header::{HeaderName, HeaderValue};
 use reqwest::Client;
@@ -188,4 +190,20 @@ fn filter_headers(headers: &HeaderMap, is_request: bool) -> HeaderMap {
         output.append(name.clone(), value.clone());
     }
     output
+}
+
+pub(crate) async fn read_limited_body(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Option<Bytes>, reqwest::Error> {
+    let mut stream = response.bytes_stream();
+    let mut buffer = BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if buffer.len().saturating_add(chunk.len()) > limit {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(Some(buffer.freeze()))
 }

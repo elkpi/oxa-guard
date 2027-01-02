@@ -62,4 +62,4 @@ codex_catalog_model = "codex-auto-review"  # 可选，默认 "codex-auto-review"
 
 - **上游目录拉取路径**：默认拉取上游 `/v1/codex/models`（Codex 原生 `{"models": [...]}` 格式）。若该 route 设置了 `rewrite_path`，则使用 `rewrite_path` 作为上游拉取路径（`rewrite_path` 在注入分支里指向“上游目录端点”）。
 - **非 magpie 上游迁移注意**：旧版本对 `/v1/models` 是纯透传；`codex_catalog_inject` 默认开启后，Codex 目录请求会改向上游 `/v1/codex/models`（或 route `rewrite_path`）拉取。如果上游不支持 `/v1/codex/models` 且没有 `rewrite_path`，该路由对 Codex 目录请求会返回上游 404/错误状态（原样透传，不伪造）；此时可将 route `rewrite_path` 配成上游实际的 Codex 目录端点，或设 `codex_catalog_inject = false` 恢复纯透传。
-- **观测**：注入分支复用 `request` span 输出一条 `info` 日志（含注入的 slug 与目录模型数，不记录请求/响应体），并递增指标 `oxa_guard_codex_catalog_injections_total`。
+- **观测**：实际新增注入条目时，复用 `request` span 输出一条 `info` 日志（含注入的 slug 与目录模型数，不记录请求/响应体）并递增指标 `oxa_guard_codex_catalog_injections_total`；上游目录已存在目标模型时记 `debug` 日志且不递增该计数器。

@@ -42,6 +42,7 @@ impl Drop for ActiveConnectionGuard {
 pub struct Metrics {
     pub requests_total: Counter<u64>,
     pub errors_total: Counter<u64>,
+    codex_catalog_injections_total: Counter<u64>,
     websocket_connections_total: Family<WsConnectionLabels, Counter>,
     websocket_active_connections: Family<TransportLabel, Gauge>,
     websocket_fallback_total: Family<ReasonLabel, Counter>,
@@ -58,6 +59,7 @@ impl Metrics {
         let mut registry = Registry::default();
         let requests_total = Counter::<u64>::default();
         let errors_total = Counter::<u64>::default();
+        let codex_catalog_injections_total = Counter::<u64>::default();
         let websocket_connections_total = Family::<WsConnectionLabels, Counter>::default();
         let websocket_active_connections = Family::<TransportLabel, Gauge>::default();
         let websocket_fallback_total = Family::<ReasonLabel, Counter>::default();
@@ -81,6 +83,11 @@ impl Metrics {
             "oxa_guard_errors",
             "Total requests that failed inside oxa-guard",
             errors_total.clone(),
+        );
+        registry.register(
+            "oxa_guard_codex_catalog_injections",
+            "Total reviewer models injected into Codex model catalogs",
+            codex_catalog_injections_total.clone(),
         );
         registry.register(
             "oxa_guard_websocket_connections",
@@ -125,6 +132,7 @@ impl Metrics {
         Self {
             requests_total,
             errors_total,
+            codex_catalog_injections_total,
             websocket_connections_total,
             websocket_active_connections,
             websocket_fallback_total,
@@ -135,6 +143,10 @@ impl Metrics {
             websocket_request_duration_seconds,
             registry,
         }
+    }
+
+    pub fn record_codex_catalog_injection(&self) {
+        self.codex_catalog_injections_total.inc();
     }
 
     pub fn encode(&self) -> String {
