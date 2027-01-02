@@ -19,7 +19,7 @@
 | [models.md](models.md) | `/v1/models` 透传与后续受控目录 |
 | [configuration.md](configuration.md) | 完整 TOML 配置示例与字段说明 |
 | [runtime.md](runtime.md) | Rust 工程结构、依赖、错误处理、安全、可观测性 |
-| [testing.md](testing.md) | 测试策略、M0 抓包清单、真实 agent 验证 |
+| [testing.md](testing.md) | 测试策略、M0 抓包清单、真实 agent 验证、覆盖率与增量覆盖率 |
 | [roadmap.md](roadmap.md) | 里程碑、验收标准、未决问题 |
 | [references.md](references.md) | 外部文档与参考资料 |
 
