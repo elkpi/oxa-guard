@@ -50,8 +50,13 @@ impl LoggingGuard {
 /// also written to a local file with local-time rotation, optional size-based
 /// rotation, and a bounded number of rotated files.
 pub fn init(logging: &LoggingConfig) -> anyhow::Result<LoggingGuard> {
-    let env_filter =
+    let mut env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&logging.level));
+    for directive in ["tungstenite=warn", "tokio_tungstenite=warn"] {
+        if let Ok(directive) = directive.parse() {
+            env_filter = env_filter.add_directive(directive);
+        }
+    }
 
     let (file_writer, file_handle) = match &logging.file {
         Some(path) => {
