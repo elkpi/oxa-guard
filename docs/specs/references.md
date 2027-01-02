@@ -10,7 +10,15 @@
 
 - https://learn.chatgpt.com/docs/sandboxing/auto-review
 - https://learn.chatgpt.com/docs/config-file/config-reference
+- https://developers.openai.com/codex/config-reference
+- https://developers.openai.com/api/docs/guides/websocket-mode?site_locale=en
+- https://developers.openai.com/api/reference/resources/responses/websocket-events
+- https://developers.openai.com/api/reference/resources/responses/methods/cancel
+- https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/codex-api/src/common.rs
+- https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/codex-api/src/endpoint/responses_websocket.rs
+- https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/codex-api/src/sse/responses.rs
 - https://github.com/openai/codex/blob/main/codex-rs/core/src/guardian/reviewer_config.rs
+- [M0 Codex WebSocket capture](../captures/codex-websocket.md)
 
 ## 3. DeepSeek Harness
 

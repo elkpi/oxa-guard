@@ -13,6 +13,7 @@
 | [overview.md](overview.md) | 背景、目标、非目标、方案选择、核心决策 |
 | [architecture.md](architecture.md) | 双表示流水线、请求/响应生命周期、协议转换 |
 | [routing.md](routing.md) | route 表、匹配规则、防递归 |
+| [websocket.md](websocket.md) | Codex Responses WebSocket、NativeWs / HttpSse、预热与中断 |
 | [guard-claude-safeguards.md](guard-claude-safeguards.md) | Claude Code `safeguards` adapter |
 | [guard-dsh-review.md](guard-dsh-review.md) | DeepSeek Harness `REVIEW_POLICY` adapter |
 | [guard-codex-review.md](guard-codex-review.md) | Codex `codex-auto-review` adapter |

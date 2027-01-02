@@ -1,0 +1,172 @@
+# Codex Responses WebSocket
+
+## 1. 范围
+
+oxa-guard 支持 Codex CLI 通过 Responses WebSocket 接入 `/v1/responses`，并在下游 WebSocket 与上游之间提供两种 transport：
+
+- **NativeWs**：上游 `[upstreams.<name>].supports_websockets = true` 且原生握手成功；下游与上游均为 Responses WebSocket。
+- **HttpSse**：上游配置 `supports_websockets = false`，或上游对 WS 握手明确返回不支持状态；下游仍保持 WebSocket，网关内部改发 Responses HTTP POST，并把 SSE 或 JSON 响应转换为 Responses WS 事件。
+
+首版仅处理 Responses face（`openai_responses`），不做 WS ↔ HTTP 的跨 face 转换，也不支持 Claude Messages、Chat Completions、Realtime、app-server WebSocket。
+
+## 2. 握手与路由规划
+
+### 2.1 识别
+
+- 请求需同时带 `Upgrade: websocket` 与 `Connection: ... upgrade ...`，且命中 WS route 候选。
+- 在读取 HTTP body 前分流，普通 HTTP 请求仍走原有代理 handler。
+- 握手阶段没有 JSON body，`model` / `system_prefix` 条件延迟到每条 `response.create` 消息匹配。
+
+### 2.2 ConnectionKey 与静态候选
+
+`WsHandshakePlanner` 按 priority 顺序扫描 route，只使用 `path`、`path_prefix`、`protocol`、`header` 做静态匹配：
+
+1. 保留所有可能被后续 body 命中的候选；遇到不再带 `model` / `system_prefix` 的无条件 route 时，后续 route 不再可达。
+2. 每个候选必须是 Responses 同 face，guard 只能是 `codex_review` / `dsh_review` / 无 guard。
+3. `rewrite_path` 会参与连接键；`query` 原样参与连接键，但在日志与 Debug 中不输出值。
+4. 连接键：
+
+```text
+ConnectionKey = upstream 名称 + 有效 rewrite_path + 原始 query
+```
+
+5. 所有候选的 ConnectionKey 必须相同；否则返回 `426`，不连接上游。
+6. 消息阶段继续用完整 `RouteMatcher` 匹配，并校验实际 route 的 ConnectionKey 与握手计划一致；不一致会拒绝该消息，不得转发。
+
+### 2.3 上游握手与 101 metadata
+
+- 复用 `upstreams.<name>` 的 `base_url`、认证覆盖、`headers`、query 与 header 过滤规则。
+- `http` → `ws`，`https` → `wss`；Host、WS key/version 等握手头由客户端库生成，不转发客户端这些握手头的值。
+- 首版不协商子协议与压缩扩展。
+- 上游 `101` 的端到端响应头（如 `openai-model`、`x-codex-turn-state`、`x-models-etag`、`x-reasoning-included`）会合并到下游 `101`。
+- 下游 `x-codex-websocket-max-message-bytes` 取上游声明值与网关 `server.max_body_bytes` 的较小值；上游未声明时使用网关上限。
+- 上游返回 `426` / `404` / `405` / `501` 时进入 HttpSse；其他 HTTP 状态（如 401/403/429/500）原样返回下游，不自动改发 HTTP。网络/TLS/超时错误返回网关错误，不降级。
+- 下游 `101` 前的认证/网络错误不会触发 HTTP 请求重放。
+
+### 2.4 HttpSse 模式握手
+
+- 当 `supports_websockets = false` 或原生握手明确不支持时，由网关本地接受下游 `101`。
+- 不伪造上游 `openai-model`、`x-models-etag`、`x-reasoning-included` 或 `x-codex-turn-state`。
+- 下游 `x-codex-websocket-max-message-bytes` 使用网关 `server.max_body_bytes`。
+- 当前实现中 `supports_websockets = false` 直接记录为 fallback reason `disabled`；原生不支持状态记录为 `unsupported_status`。
+
+## 3. 消息与 guard
+
+客户端完整 Text 消息解析为 JSON 对象：
+
+- `type = "response.interrupt"`：原样转发到当前上游连接或进入 HttpSse 中断处理，不做 model route。
+- `type = "response.create"`：执行完整 `RouteMatcher`，校验 ConnectionKey，再复用现有 `codex_review` / `dsh_review` 改写逻辑和 route 级同 face model patch。
+- 未知 `type`、非法 JSON、过小非法结构：返回 with status 的 Responses wrapped error，不转发。
+- 无改写时保留原始字节；改写后重新序列化 JSON。
+- `generate = false` 预热仍执行 route/guard；在 NativeWs 转发，在 HttpSse 本地模拟（见第 4 节）。
+
+### 3.1 响应 model 还原
+
+- 仅对 `response.created`、`response.in_progress`、`response.completed`、`response.failed`、`response.incomplete` 这些白名单事件中的 `response.model` 做定点 patch。
+- 不扫描 artifact 文本、工具参数、错误消息或未知事件。
+- 终止事件完成后清除该逻辑请求的还原上下文，下一请求不得继承。
+- 终止事件集合固定为：`error`、`response.completed`、`response.failed`、`response.incomplete`。
+
+## 4. NativeWs 连接状态机
+
+- 一条下游 WS 对应一条上游 WS；内部状态只有 `Idle` 与 `Streaming { response }`，不保存历史 transcript，不自动重放请求。
+- `Idle` 才接受新的 `response.create`；`Streaming` 中收到第二个 create 以 Close `1008` 关闭。
+- 客户端 Text 消息按 `WsMessage` 处理，Binary 以 `1003` 关闭；Ping/Pong 只转发，不改变业务状态。
+- 活动流使用 `server.stream_idle_timeout`；只有上游数据消息重置计时，Ping/Pong 不重置。
+- 上游终止事件到达并转发后回到 `Idle`。
+- 上游 Close 原样传播给下游，不降级、不新建 HTTP 请求、不重放。
+- 消息大小受 `server.max_body_bytes` 限制，超限 Close `1009`；物理分片由 WebSocket 库重组后交给状态机。
+- 上游 `101` 后进入 NativeWs；之后再发生错误只传播/关闭，不切换 HttpSse。
+
+## 5. HttpSse 降级与连接状态机
+
+### 5.1 create 动作顺序
+
+`prepare_http_action` 按固定顺序分类：
+
+1. **本地 warmup**：`generate = false` 的 create 不发送 HTTP，直接返回本地 `response.created` 与空 `output` 的 `response.completed`；model 使用客户端原始 model（有 guard 时取 `original_model`），记录 `warmup_emulated`。
+2. **全量重试**：带非空 `previous_response_id` 时返回 `previous_response_not_found` wrapped error，不调用上游 HTTP；由 Codex 按 M0 行为去掉 previous ID 后重发完整输入。
+3. **完整请求**：移除 `type`，拒绝残留的 `generate` / `previous_response_id`；保留 `store`、`input`、`tools`、`instructions`、`client_metadata` 等字段；构造 HTTP POST，保留 path/query、认证上下文与其他 headers；移除 WS 专用头与 `OpenAI-Beta` 中的 `responses_websockets` token，保留其他 beta token；`stream = true` 时设置 `Accept: text/event-stream`。
+4. 请求体超过 `server.max_body_bytes` 返回 `413` 语义 wrapped error。
+
+### 5.2 HTTP 响应转换
+
+- 非 2xx：`http_wrapped_error` 保留 HTTP status、结构化 `error` 与白名单头（当前为 `retry-after`）；不进入正常 created/completed 序列。
+- SSE：每个 JSON data 帧转一条 WS Text message；`[DONE]` 只允许出现在终止事件后；提前 `[DONE]`、流结束无终止事件、终止后事件均报流错误；不伪造 completed。
+- SSE 活跃流以 `server.stream_idle_timeout` 计时，仅在收到 HTTP body 数据时重置。
+- 非流式 JSON：有界读取 body（`server.max_body_bytes`）；成功响应生成 `response.created` → 每个真实 `response.output` item 的 `response.output_item.done` → `response.completed`，不生成 delta，不丢失输出；body 超限返回 `413` 语义 wrapped error，不生成 created/completed。
+- metadata：`HttpResponseConverter::metadata_event` 只输出白名单 HTTP 响应头为 `codex.response.metadata`；不包含 Cookie、认证或未知头。
+- 首版支持 `codex.response.metadata` 白名单：`x-codex-turn-state`、`x-models-etag`、`x-reasoning-included`、`x-codex-safety-buffering-enabled`、`x-codex-safety-buffering-faster-model`。
+
+### 5.3 串行与中断
+
+- 同一时刻最多一个上游 HTTP 请求；Streaming 中收到第二个 create 以 `1008` 关闭并取消活动 HTTP。
+- 客户端关闭或 shutdown：drop 上游 HTTP response body 取消传输，不伪造完成事件。
+- 活动请求收到 `response.interrupt`：
+  1. 先 drop 上游 HTTP response body（取消传输，不调用 background-only `/cancel`）；
+  2. 发送 `response.interrupt.accepted`；
+  3. 以当前 `response.created` 的 response 为模板，发送 `response.incomplete`（`status = "incomplete"`、`incomplete_details.reason = "interrupted"`），并应用响应 model patch；
+  4. 回到 Idle。
+- 若已收到终止事件导致竞态，不追加第二个终止；若 Idle 无活动请求或模板不存在，返回 `response.interrupt.failed`，不伪造 accepted。
+- 中断确认只代表网关取消 HTTP 传输，不声明上游已停止服务端计算。
+
+## 6. M0 定形与已知限制
+
+`docs/captures/codex-websocket.md` 记录 Codex CLI 0.180.0 实测结果：
+
+- 路径 `/v1/responses`；握手 `OpenAI-Beta: responses_websockets=2026-02-06`；协议为 Text 消息、JSON `response.create`。
+- 预热使用 `generate = false`，guardian 预热位于独立连接并带 `client_metadata.x-openai-subagent = "guardian"`；本地空输出预热响应可被 Codex 接受。
+- Reviewer 模型依赖模型目录：目录含 `codex-auto-review` 时为 `codex-auto-review`，否则回退主模型且仍带 guardian metadata；当前 `codex_review` 仍按 `model` 路由（模型目录广告或 override 场景），无目录回退需另行评审，不静默扩展为 body 语义路由。
+- `response.interrupt` 需要 Codex `interrupt_on_cancel` 功能（0.180.0 默认关闭）；网关同时容忍取消时只 Close 不发 interrupt 的客户端。
+- `previous_response_not_found` 在重试预算充足时由 Codex 发起新的 WS 连接并发送完整 input；在 `stream_max_retries = 0` 时可能改走 HTTP POST 做完整重试；网关自身绝不把增量请求直接发往 HTTP 上游。
+- 下游 `426` 触发 Codex 整体回退 HTTP；`404/405/501` 与 `401` 在重试预算耗尽后也可能被 Codex 自行回退 HTTP。网关内部只在原生握手阶段对明确不支持状态做 HttpSse 降级。
+- JSON 响应转 WS 必须转发真实 `response.output_item.done`，仅 created+completed 会丢失输出。
+
+## 7. 资源、背压与清理
+
+- 接入 `server.max_body_bytes` 作为完整 WS 消息与上游 WS 消息上限；单条超限 Close `1009` 或返回对应错误。
+- 不使用无界 channel；连接内直接 `await` 写入形成自然背压；测试用 gated `ScriptedPeer` 验证阻塞期间不预读上游事件。
+- 每个连接由一个状态所有者持有；写失败、Close、网络错误、panic 均清理两侧连接。
+- `ConnectionTracker` 记录升级连接任务；shutdown 时 `close_all` 通知连接发送 Close `1001`，在 `server.shutdown_grace` 内等待 `wait_empty`，超时 `abort_all`。
+- 活动 HTTP 请求在中断/关闭/shutdown 时 drop body，取消传输并释放任务。
+- 测试和 M0 临时进程、mock listener、日志目录均在用例结束清理。
+
+## 8. 可观测性与安全
+
+### 8.1 指标
+
+固定有界标签指标：
+
+- `oxa_guard_websocket_connections_total{transport,outcome}`（transport: `native_ws` / `http_sse` / `none`；outcome: `ok` / `error` / `rejected`）
+- `oxa_guard_websocket_active_connections{transport}`（RAII guard，Drop 递减）
+- `oxa_guard_websocket_fallback_total{reason}`（`unsupported_status` / `disabled`）
+- `oxa_guard_websocket_full_retry_total`
+- `oxa_guard_websocket_warmup_emulated_total`
+- `oxa_guard_websocket_interrupt_transport_cancelled_total`
+- `oxa_guard_websocket_errors_total{reason}`（`protocol` / `transport` / `shutdown` / `handshake`）
+- `oxa_guard_websocket_request_duration_seconds{transport,route,guard}` histogram
+
+不使用 model、session id、thread id、response id 或 header 值作为标签。现有 HTTP 指标 `oxa_guard_requests_total` / `oxa_guard_errors_total` 语义保持不变。
+
+### 8.2 日志
+
+- 连接级 span `websocket_connection`：本地 connection id、`session_id`、`client_ip`、`path`（不含 query）、`upstream`、`transport`。
+- 逻辑请求 span `websocket_request`：`transport`、`route`、`guard`；记录 started/completed 与耗时。
+- 不记录 body/payload、事件内容、response id、`previous_response_id`、query、密钥、认证头；不记录 model 名。
+- Close 只记录 code 类型/日志字段，不记录 reason。
+- WS `session_id` 复用既有提取顺序（含 `session-id` header），不改变 HTTP session 提取；`logging.session_id_prefix` 对 WS 日志同样生效。
+- 依赖 `tungstenite` / `tokio_tungstenite` 的 trace 日志在 `logging::init` 中被限制到 `warn`，避免其打印完整握手请求（含 Authorization）。
+- 上游 URL、认证值不写入日志或错误消息；`ConnectionKey` Debug 隐藏 query，`WsHandshakePlan` Debug 不输出上游认证字段。
+
+## 9. 配置
+
+```toml
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+supports_websockets = true   # 默认 false
+```
+
+- `supports_websockets = true`：原生 WS 优先，明确不支持状态时进入 HttpSse。
+- `supports_websockets = false`（默认）：不尝试上游 WS，直接 HttpSse；Codex 仍可使用 WS 连接网关。
+- 该字段只影响下游响应 WS 时的上游 transport，不影响普通 HTTP/SSE 请求。
+- 完整字段与示例见 [configuration.md](configuration.md)。

@@ -126,3 +126,12 @@
 - 不缓冲整个流：Claude Code 只扣最后一个 `message_delta`；dsh / Codex 不扣。
 - 下游错误原样返回；不伪造成功。
 - 未知端点、未知字段默认透传。
+
+## 8. WebSocket 路径
+
+- `/v1/responses` 的 `Upgrade: websocket` 在读取 HTTP body 前分流到 WS handler；普通 HTTP/SSE 请求路径保持不变。
+- 握手先做静态候选路由规划，要求唯一 ConnectionKey（upstream + rewrite_path + query）；不唯一或跨 face/不支持的 guard 返回 `426`。
+- 上游 `supports_websockets = true` 时先尝试原生 WS 握手；`101` 进入 NativeWs 并把上游 101 端到端 metadata 合并到下游 101。上游明确不支持状态或配置 `supports_websockets = false` 时进入 HttpSse，由网关本地接受下游 `101`。
+- 每条完整 `response.create` 再执行完整 route 匹配、ConnectionKey 校验、`codex_review` / `dsh_review` 改写和响应 `response.model` 白名单 patch；不缓存 transcript，不自动重放。
+- HttpSse 中 `generate = false` 本地模拟空输出预热；`previous_response_id` 返回 `previous_response_not_found` 让 Codex 全量重试；`response.interrupt` 取消 HTTP 传输并以 `response.interrupt.accepted` + `response.incomplete(reason=interrupted)` 结束。
+- 具体协议、限制、指标与已知限制见 [websocket.md](websocket.md)。

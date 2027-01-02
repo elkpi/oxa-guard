@@ -37,6 +37,7 @@ on_error = "fail"               # fail | passthrough
 - **Claude Code**：`path = "/v1/messages"`，`action = "guard"`，`guard = "claude_safeguards"`。只有 body 含 `safeguards` 才走完整 guard；无 `safeguards` 的普通 Messages 请求按普通透传（仍可被 route 的 model 改写）。
 - **dsh 官方 Auto review**：`system_prefix = "REVIEW_POLICY"`，`source = "auto"`，`target = "same"`。三种 face 都匹配；这是唯一需要读 system prompt 的规则。
 - **Codex reviewer**：`model = ["codex-auto-review"]`（可加模型目录里的 override 值），`source = "openai_responses"`，`target = "openai_responses"`。按模型路由，不解析 body 语义。
+- **Responses WebSocket**：握手阶段没有 body，`WsHandshakePlanner` 只按 `path` / `path_prefix` / `protocol` / `header` 收集所有可达候选；`model` / `system_prefix` 延迟到每条 `response.create`。候选必须是 Responses 同 face，guard 仅允许 `codex_review` / `dsh_review` / 无 guard。所有候选的 ConnectionKey（upstream + 有效 `rewrite_path` + 原始 query）必须一致，否则返回 `426`；消息阶段再做完整 route 匹配并校验 ConnectionKey。详见 [websocket.md](websocket.md)。
 - **models**：单独 route，`path_prefix = "/v1/models"`，`action = "passthrough"`，`upstream = "model-catalog"`。Codex 的独立 catalog 可以用路径前缀区分（例如 `/codex/v1/models` + `rewrite_path = "/v1/models"`）。
 
 ## 4. 防递归
