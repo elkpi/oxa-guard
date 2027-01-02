@@ -270,14 +270,7 @@ fn build_headers(
             }
         }
         "config" => {
-            for (name, value) in &upstream.headers {
-                if let (Ok(name), Ok(value)) = (
-                    http::header::HeaderName::from_bytes(name.as_bytes()),
-                    http::header::HeaderValue::from_str(value),
-                ) {
-                    headers.insert(name, value);
-                }
-            }
+            crate::proxy::apply_upstream_auth(&mut headers, upstream);
         }
         _ => {}
     }

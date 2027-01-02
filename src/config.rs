@@ -131,6 +131,9 @@ impl Default for MetricsConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UpstreamConfig {
     pub base_url: Url,
+    /// Static gateway-side API key used instead of forwarding the client's credentials.
+    #[serde(default)]
+    pub api_key: Option<String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
 }
@@ -335,6 +338,24 @@ impl Config {
             return Err(ConfigError::Validation(
                 "at least one upstream is required".to_string(),
             ));
+        }
+        for (name, upstream) in &self.upstreams {
+            if let Some(api_key) = &upstream.api_key
+                && (api_key.is_empty() || http::header::HeaderValue::from_str(api_key).is_err())
+            {
+                return Err(ConfigError::Validation(format!(
+                    "upstreams.{name}.api_key must be a non-empty HTTP header value"
+                )));
+            }
+            for (header_name, header_value) in &upstream.headers {
+                if http::header::HeaderName::from_bytes(header_name.as_bytes()).is_err()
+                    || http::header::HeaderValue::from_str(header_value).is_err()
+                {
+                    return Err(ConfigError::Validation(format!(
+                        "upstreams.{name}.headers has invalid header for key {header_name:?}"
+                    )));
+                }
+            }
         }
 
         let mut names = BTreeSet::new();

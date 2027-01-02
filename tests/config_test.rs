@@ -471,3 +471,61 @@ fn logging_rejects_empty_file() {
     let error = Config::load(&path).unwrap_err().to_string();
     assert!(error.contains("logging.file"), "{error}");
 }
+
+fn config_with_upstream(extra: &str) -> String {
+    format!(
+        r#"
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+{extra}
+
+[[routes]]
+name = "catch-all"
+match = {{ path_prefix = "/" }}
+action = "passthrough"
+upstream = "magpie"
+"#
+    )
+}
+
+#[test]
+fn upstream_api_key_defaults_to_none_and_parses() {
+    let default_cfg = Config::load(&write_tmp(
+        "upstream-no-key.toml",
+        &config_with_upstream(""),
+    ))
+    .unwrap();
+    assert_eq!(default_cfg.upstreams["magpie"].api_key, None);
+
+    let cfg = Config::load(&write_tmp(
+        "upstream-with-key.toml",
+        &config_with_upstream(r#"api_key = "gw-secret-ak""#),
+    ))
+    .unwrap();
+    assert_eq!(
+        cfg.upstreams["magpie"].api_key.as_deref(),
+        Some("gw-secret-ak")
+    );
+}
+
+#[test]
+fn upstream_auth_rejects_invalid_values_without_leaking_secret() {
+    let cases = [
+        (r#"api_key = """#, "api_key"),
+        (r#"api_key = "bad\nkey-secret""#, "api_key"),
+        (r#"headers = { "bad header" = "value-secret" }"#, "headers"),
+        (
+            r#"headers = { "Authorization" = "bad\nvalue-secret" }"#,
+            "headers",
+        ),
+    ];
+    for (index, (extra, expected)) in cases.iter().enumerate() {
+        let path = write_tmp(
+            &format!("upstream-bad-auth-{index}.toml"),
+            &config_with_upstream(extra),
+        );
+        let error = Config::load(&path).unwrap_err().to_string();
+        assert!(error.contains(expected), "{extra}: {error}");
+        assert!(!error.contains("secret"), "error leaked secret: {error}");
+    }
+}
