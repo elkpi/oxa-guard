@@ -28,6 +28,8 @@ path = "/metrics"
 
 [upstreams.magpie]
 base_url = "http://127.0.0.1:3425"
+# api_key = "sk-..."                 # 可选：配置后使用网关侧 AK 对接，不再透传客户端 AK；默认不配置则透传客户端认证头
+# [upstreams.magpie.headers]         # 可选：附加/覆盖发往该 upstream 的请求头（如自定义鉴权头）
 
 [upstreams.codex-catalog]
 base_url = "http://127.0.0.1:8317"
@@ -162,6 +164,14 @@ upstream = "magpie"
 
 设置 `file` 后，实际日志文件按 `rotation` 粒度以本地时间命名（`<basename>_<时间>.<ext>`）：`minutely` 为 `<YYYY-MM-DD-HH-MM>`，`hourly` 为 `<YYYY-MM-DD-HH>`，`daily` 为 `<YYYY-MM-DD>`（例如 `oxa-guard_2027-01-01-19.log`）。配置的 `file` 路径（例如 `oxa-guard.log`）是指向当前实际文件的软链接，轮转时自动更新；同一周期内因大小上限多次轮转时追加 `.restart-NNNN`（例如 `oxa-guard_2027-01-01-19.restart-0001.log`）。文件以追加方式打开，重启后继续写入当前周期文件。写入先缓冲、周期 flush，进程正常退出时立即 flush。文件大小判断在下一条日志写入前进行，因此单文件最多超出 `max_file_size` 一条日志。文件中的 `text` 输出不含 ANSI 颜色转义（stdout 保持终端着色）。
 
+### `[upstreams.<name>]`
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `base_url` | 必填 | 上游基础 URL（仅来自配置，不接受请求中的绝对 URL） |
+| `api_key` | 未设置 | 可选；网关侧认证 AK。配置非空值后，所有经此 upstream 的代理请求先移除客户端的 `Authorization` / `x-api-key` / `api-key`，再写入本服务的 `Authorization: Bearer <api_key>` 和 `x-api-key: <api_key>`（兼容两类网关鉴权习惯）；未配置时不改变客户端认证头（原样透传）。分类器 `auth = "config"` 也使用此值 |
+| `headers` | `{}` | 可选字符串表；附加/覆盖发往该 upstream 的请求头。若表内包含认证头（`Authorization` / `x-api-key` / `api-key`，大小写不敏感）或已配置 `api_key`，会先移除客户端的这三类认证头再写入（客户端 AK 不会与网关 AK 混用）；非认证自定义头仅覆盖同名头或追加，不影响客户端认证透传。表内同名 header 最后写入，可覆盖 `api_key` 生成的默认头（如只想发 `x-api-key`，可不配 `api_key` 而只在此写 `x-api-key`） |
+
 ### `[classifiers.<name>]`
 
 | 字段 | 默认 | 说明 |
@@ -200,10 +210,12 @@ upstream = "magpie"
 - `policy` 与 `policy_file` 同时设置、`policy` 为空、`policy_file` 不可读或内容为空；
 - `logging.rotation` 不在 `minutely` / `hourly` / `daily`；
 - `logging.file` 为空字符串、`logging.max_file_size` 为 0 或格式非法、`logging.max_log_files = 0`；
-- `logging.session_id_prefix` 包含换行符等控制字符。
+- `logging.session_id_prefix` 包含换行符等控制字符；
+- `upstreams.<name>.api_key` 为空字符串或不是合法 HTTP header 值；
+- `upstreams.<name>.headers` 包含非法 header 名或非法 header 值。
 
 **未知字段处理**：所有配置表（含 `routes` / `routes.match` / `upstreams.*` / `classifiers.*` 等嵌套表）遇到不认识的字段不再拒绝启动，而是忽略该字段，并在日志初始化完成后逐条输出 `WARN` 日志（消息 `unknown config field ignored`，字段 `field` 为完整路径，如 `logging.unknown_log`、`routes[0].match.unknown_match`、`upstreams.magpie.foo`），便于排查配置拼写错误。已知字段的类型错误或非法取值仍按上表拒绝启动；若 `logging.level` 过滤级别高于 `warn`（如 `error`），按日志过滤规则不输出该 warning。
 
 ## 4. 环境变量
 
-v1 只支持配置文件。敏感 header 由 agent 透传，不写入配置文件；如需静态认证，使用 `[upstreams.<name>.headers]` 或 `[classifiers.<name>.headers]`，并确保配置文件权限为 `0600`。
+v1 只支持配置文件。默认情况下客户端认证 header（`Authorization`、`x-api-key` 等）由 agent 透传，不写入配置文件；如需网关侧静态认证，使用 `[upstreams.<name>]` 的 `api_key` 或 `[upstreams.<name>.headers]`（分类器在 `auth = "config"` 时使用其所引用 upstream 的 `api_key` / `headers`），配置文件含密钥时须确保权限为 `0600`；`api_key` 与 header 值不写入日志或校验报错。

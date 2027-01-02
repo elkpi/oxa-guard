@@ -121,7 +121,7 @@
 
 ## 7. 透明代理原则
 
-- 不改认证：`Authorization`、`x-api-key`、`anthropic-beta`、`OpenAI-*`、query 全部原样转发。
+- 认证默认透传：`Authorization`、`x-api-key`、`anthropic-beta`、`OpenAI-*`、query 默认原样转发；仅当 upstream 配置了 `api_key` 或认证 `headers` 时替换为该网关侧认证（不透传客户端 AK）。
 - 不改无关 body 字段；只改 `model` / `reasoning` / `safeguards` / 注入 `safeguard_results`。
 - 不缓冲整个流：Claude Code 只扣最后一个 `message_delta`；dsh / Codex 不扣。
 - 下游错误原样返回；不伪造成功。
