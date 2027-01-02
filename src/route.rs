@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
+use std::fmt;
+
 use http::{HeaderMap, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::config::{MatchConfig, RouteConfig};
+use crate::config::{MatchConfig, RouteConfig, UpstreamConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Face {
@@ -53,6 +56,80 @@ pub struct RequestMeta<'a> {
     pub body: Option<&'a Value>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConnectionKey {
+    pub upstream: String,
+    pub path: String,
+    pub query: Option<String>,
+}
+
+impl fmt::Debug for ConnectionKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConnectionKey")
+            .field("upstream", &self.upstream)
+            .field("path", &self.path)
+            .field("query", &self.query.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[derive(Clone)]
+pub struct WsHandshakePlan {
+    pub key: ConnectionKey,
+    pub upstream: UpstreamConfig,
+}
+
+impl fmt::Debug for WsHandshakePlan {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WsHandshakePlan")
+            .field("key", &self.key)
+            .field(
+                "upstream_supports_websockets",
+                &self.upstream.supports_websockets,
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WsPlanError {
+    NoCandidate,
+    Ambiguous,
+    CrossFace,
+    UnsupportedGuard,
+}
+
+impl fmt::Display for WsPlanError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::NoCandidate => "no websocket route candidate",
+            Self::Ambiguous => "websocket route candidates use different upstreams",
+            Self::CrossFace => "websocket route requires a non-Responses face",
+            Self::UnsupportedGuard => "websocket route uses an unsupported guard",
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for WsPlanError {}
+
+pub fn websocket_connection_key(
+    route: &RouteConfig,
+    path: &str,
+    query: Option<&str>,
+) -> ConnectionKey {
+    ConnectionKey {
+        upstream: route.upstream.clone(),
+        path: route
+            .rewrite_path
+            .clone()
+            .unwrap_or_else(|| path.to_string()),
+        query: query.map(str::to_string),
+    }
+}
+
 pub struct RouteMatcher {
     routes: Vec<RouteConfig>,
 }
@@ -77,6 +154,59 @@ impl RouteMatcher {
         self.routes
             .iter()
             .find(|route| route_matches(&route.match_, meta))
+    }
+
+    pub fn plan_websocket(
+        &self,
+        upstreams: &BTreeMap<String, UpstreamConfig>,
+        meta: &RequestMeta<'_>,
+    ) -> Result<WsHandshakePlan, WsPlanError> {
+        let (match_path, query) = match meta.path.split_once('?') {
+            Some((path, query)) => (path, Some(query)),
+            None => (meta.path, None),
+        };
+        let static_meta = RequestMeta {
+            method: meta.method,
+            path: match_path,
+            headers: meta.headers,
+            body: None,
+        };
+        let source_face = infer_face(match_path);
+        let mut selected: Option<(ConnectionKey, UpstreamConfig)> = None;
+
+        for route in &self.routes {
+            if !static_route_matches(&route.match_, &static_meta) {
+                continue;
+            }
+            let target = route.target.resolve(Face::OpenAiResponses);
+            if source_face != Some(Face::OpenAiResponses) || target != Face::OpenAiResponses {
+                return Err(WsPlanError::CrossFace);
+            }
+            if let Some(guard) = route.guard.as_deref()
+                && !matches!(guard, "codex_review" | "dsh_review")
+            {
+                return Err(WsPlanError::UnsupportedGuard);
+            }
+            let upstream = upstreams
+                .get(&route.upstream)
+                .cloned()
+                .ok_or(WsPlanError::NoCandidate)?;
+            let key = websocket_connection_key(route, match_path, query);
+            match &selected {
+                Some((existing_key, _)) if existing_key != &key => {
+                    return Err(WsPlanError::Ambiguous);
+                }
+                Some(_) => {}
+                None => selected = Some((key, upstream)),
+            }
+            if route.match_.model.is_empty() && route.match_.system_prefix.is_empty() {
+                break;
+            }
+        }
+
+        selected
+            .map(|(key, upstream)| WsHandshakePlan { key, upstream })
+            .ok_or(WsPlanError::NoCandidate)
     }
 }
 
@@ -151,19 +281,7 @@ fn content_text(value: &Value) -> Option<String> {
 }
 
 fn route_matches(match_: &MatchConfig, meta: &RequestMeta<'_>) -> bool {
-    if let Some(path) = &match_.path
-        && meta.path != path
-    {
-        return false;
-    }
-    if let Some(prefix) = &match_.path_prefix
-        && !meta.path.starts_with(prefix)
-    {
-        return false;
-    }
-    if let Some(protocol) = match_.protocol
-        && infer_face(meta.path) != Some(protocol)
-    {
+    if !static_route_matches(match_, meta) {
         return false;
     }
     if !match_.model.is_empty() {
@@ -195,6 +313,25 @@ fn route_matches(match_: &MatchConfig, meta: &RequestMeta<'_>) -> bool {
         {
             return false;
         }
+    }
+    true
+}
+
+fn static_route_matches(match_: &MatchConfig, meta: &RequestMeta<'_>) -> bool {
+    if let Some(path) = &match_.path
+        && meta.path != path
+    {
+        return false;
+    }
+    if let Some(prefix) = &match_.path_prefix
+        && !meta.path.starts_with(prefix)
+    {
+        return false;
+    }
+    if let Some(protocol) = match_.protocol
+        && infer_face(meta.path) != Some(protocol)
+    {
+        return false;
     }
     for (name, pattern) in &match_.header {
         let Some(value) = meta.headers.get(name).and_then(|value| value.to_str().ok()) else {

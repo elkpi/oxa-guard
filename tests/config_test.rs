@@ -529,3 +529,20 @@ fn upstream_auth_rejects_invalid_values_without_leaking_secret() {
         assert!(!error.contains("secret"), "error leaked secret: {error}");
     }
 }
+
+#[test]
+fn upstream_supports_websockets_defaults_false_and_parses() {
+    let default_cfg = Config::load(&write_tmp(
+        "upstream-websocket-default.toml",
+        &config_with_upstream(""),
+    ))
+    .unwrap();
+    assert!(!default_cfg.upstreams["magpie"].supports_websockets);
+
+    let cfg = Config::load(&write_tmp(
+        "upstream-websocket-true.toml",
+        &config_with_upstream("supports_websockets = true"),
+    ))
+    .unwrap();
+    assert!(cfg.upstreams["magpie"].supports_websockets);
+}

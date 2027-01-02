@@ -136,6 +136,9 @@ pub struct UpstreamConfig {
     pub api_key: Option<String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    /// Whether this upstream supports Responses WebSocket transport.
+    #[serde(default)]
+    pub supports_websockets: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
