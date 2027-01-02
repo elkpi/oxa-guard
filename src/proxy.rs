@@ -129,7 +129,7 @@ pub(crate) fn apply_upstream_auth(headers: &mut HeaderMap, upstream: &UpstreamCo
     }
 }
 
-fn filter_request_headers(headers: &HeaderMap) -> HeaderMap {
+pub(crate) fn filter_request_headers(headers: &HeaderMap) -> HeaderMap {
     filter_headers(headers, true)
 }
 
