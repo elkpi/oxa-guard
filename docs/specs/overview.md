@@ -72,10 +72,11 @@ oxa-guard 是**透明 auto-review 网关**。它在不改动 agent 与下游网�
 ### 5.2 Codex Auto-review（Guardian）
 
 - 没有 `safeguards` 协议；使用独立 reviewer subagent。
-- reviewer 走同一个 `model_provider`（当前 `custom` → magpie），模型来自模型目录的 `auto_review_model_override` 或默认 `codex-auto-review`。
+- reviewer 走同一个 `model_provider`（当前 `custom` → magpie），模型来自模型目录：当 `model_catalog_url` 指向本网关 `/v1/models` 时，oxa-guard 默认通过 `codex_catalog_inject` 在内存中注入 `codex-auto-review`（见 [models.md](models.md)）；也可由模型目录的 `auto_review_model_override` 指定。
 - reviewer 默认偏好 low reasoning effort。
 - `https://api.openai.com/v1/decisions`（ARC / cyber safety）不走模型 provider，网关无法拦截。
-- 已验证 Codex：`0.177.3`，`model_provider = "custom"`，`base_url = "http://127.0.0.1:3425/v1"`，`wire_api = "responses"`，`model_catalog_url = "http://127.0.0.1:8317/v1/models"`（catalog 为独立服务，可达性需在部署时确认）。
+- 已验证 Codex `0.177.3`：`model_provider = "custom"`，`base_url = "http://127.0.0.1:3425/v1"`，`wire_api = "responses"`，`model_catalog_url = "http://127.0.0.1:8317/v1/models"`（当时指向独立 catalog 服务）。
+- 已验证 Codex `0.180.0`（WS 与模型目录注入）：`base_url = "http://127.0.0.1:3426/v1"`（本网关）、`supports_websockets = true`、`model_catalog_url = "http://127.0.0.1:3426/v1/models"`（由本网关内存注入 `codex-auto-review`，无需独立 catalog 服务）。
 
 ### 5.3 DeepSeek Harness Auto review（dsh）
 

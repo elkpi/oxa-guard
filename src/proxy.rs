@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::Request;
+use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt;
 use http::HeaderMap;
 use http::header::{HeaderName, HeaderValue};
 use reqwest::Client;
@@ -68,6 +70,34 @@ impl Proxy {
         Ok(response)
     }
 
+    pub async fn fetch_codex_catalog(
+        &self,
+        route: &RouteConfig,
+        client_headers: &HeaderMap,
+        query: Option<&str>,
+    ) -> Result<reqwest::Response, ProxyError> {
+        let upstream = self
+            .upstreams
+            .get(&route.upstream)
+            .ok_or_else(|| ProxyError::UnknownUpstream(route.upstream.clone()))?;
+        let mut url = upstream.base_url.clone();
+        url.set_path(route.rewrite_path.as_deref().unwrap_or("/v1/codex/models"));
+        if let Some(query) = query.filter(|q| !q.is_empty()) {
+            url.set_query(Some(query));
+        }
+
+        let mut headers = filter_request_headers(client_headers);
+        // Gateway parses the catalog JSON in memory, so request uncompressed upstream bytes.
+        headers.remove("accept-encoding");
+        apply_upstream_auth(&mut headers, upstream);
+
+        let mut builder = self.client.request(reqwest::Method::GET, url);
+        for (name, value) in &headers {
+            builder = builder.header(name, value);
+        }
+        Ok(builder.send().await.map_err(reqwest::Error::without_url)?)
+    }
+
     pub async fn forward_upstream(
         &self,
         req: Request<Body>,
@@ -93,7 +123,11 @@ impl Proxy {
             builder = builder.header(name, value);
         }
         let body = reqwest::Body::wrap_stream(body.into_data_stream());
-        Ok(builder.body(body).send().await?)
+        Ok(builder
+            .body(body)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?)
     }
 }
 
@@ -129,7 +163,7 @@ pub(crate) fn apply_upstream_auth(headers: &mut HeaderMap, upstream: &UpstreamCo
     }
 }
 
-fn filter_request_headers(headers: &HeaderMap) -> HeaderMap {
+pub(crate) fn filter_request_headers(headers: &HeaderMap) -> HeaderMap {
     filter_headers(headers, true)
 }
 
@@ -162,4 +196,20 @@ fn filter_headers(headers: &HeaderMap, is_request: bool) -> HeaderMap {
         output.append(name.clone(), value.clone());
     }
     output
+}
+
+pub(crate) async fn read_limited_body(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<Option<Bytes>, reqwest::Error> {
+    let mut stream = response.bytes_stream();
+    let mut buffer = BytesMut::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if buffer.len().saturating_add(chunk.len()) > limit {
+            return Ok(None);
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(Some(buffer.freeze()))
 }

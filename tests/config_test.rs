@@ -529,3 +529,223 @@ fn upstream_auth_rejects_invalid_values_without_leaking_secret() {
         assert!(!error.contains("secret"), "error leaked secret: {error}");
     }
 }
+
+#[test]
+fn upstream_supports_websockets_defaults_false_and_parses() {
+    let default_cfg = Config::load(&write_tmp(
+        "upstream-websocket-default.toml",
+        &config_with_upstream(""),
+    ))
+    .unwrap();
+    assert!(!default_cfg.upstreams["magpie"].supports_websockets);
+
+    let cfg = Config::load(&write_tmp(
+        "upstream-websocket-true.toml",
+        &config_with_upstream("supports_websockets = true"),
+    ))
+    .unwrap();
+    assert!(cfg.upstreams["magpie"].supports_websockets);
+}
+
+#[test]
+fn codex_catalog_defaults_enabled_and_configurable() {
+    let default_cfg: Config = toml::from_str(
+        r#"
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+[[routes]]
+name = "models"
+match = { path_prefix = "/v1/models" }
+action = "passthrough"
+upstream = "magpie"
+"#,
+    )
+    .unwrap();
+    assert!(default_cfg.codex_catalog_inject);
+    assert_eq!(default_cfg.codex_catalog_model, "codex-auto-review");
+
+    let config: Config = toml::from_str(
+        r#"
+codex_catalog_inject = false
+codex_catalog_model = "my-reviewer"
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+[[routes]]
+name = "models"
+match = { path_prefix = "/v1/models" }
+action = "passthrough"
+upstream = "magpie"
+"#,
+    )
+    .unwrap();
+    assert!(!config.codex_catalog_inject);
+    assert_eq!(config.codex_catalog_model, "my-reviewer");
+}
+
+#[test]
+fn codex_catalog_config_load_and_validation() {
+    let dir = std::env::temp_dir().join(format!(
+        "oxa-guard-codex-catalog-config-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let good_path = dir.join("good.toml");
+    std::fs::write(
+        &good_path,
+        r#"
+codex_catalog_inject = true
+codex_catalog_model = "custom-review-model"
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+[[routes]]
+name = "models"
+match = { path_prefix = "/v1/models" }
+action = "passthrough"
+upstream = "magpie"
+"#,
+    )
+    .unwrap();
+    let loaded = Config::load(&good_path).unwrap();
+    assert!(loaded.codex_catalog_inject);
+    assert_eq!(loaded.codex_catalog_model, "custom-review-model");
+    assert!(
+        loaded.ignored_fields.is_empty(),
+        "unexpected ignored: {:?}",
+        loaded.ignored_fields
+    );
+
+    let bad_path = dir.join("bad.toml");
+    std::fs::write(
+        &bad_path,
+        r#"
+codex_catalog_model = "   "
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+[[routes]]
+name = "models"
+match = { path_prefix = "/v1/models" }
+action = "passthrough"
+upstream = "magpie"
+"#,
+    )
+    .unwrap();
+    assert!(Config::load(&bad_path).is_err());
+
+    let override_path = dir.join("override.toml");
+    std::fs::write(
+        &override_path,
+        r#"
+codex_catalog_policy_template = "custom template"
+codex_catalog_node_repl_policy = "custom node policy"
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+[[routes]]
+name = "models"
+match = { path_prefix = "/v1/models" }
+action = "passthrough"
+upstream = "magpie"
+"#,
+    )
+    .unwrap();
+    let loaded = Config::load(&override_path).unwrap();
+    assert_eq!(
+        loaded.codex_catalog_policy_template.as_deref(),
+        Some("custom template")
+    );
+    assert_eq!(
+        loaded.codex_catalog_node_repl_policy.as_deref(),
+        Some("custom node policy")
+    );
+    assert!(loaded.ignored_fields.is_empty());
+
+    let bad_tpl_path = dir.join("bad-tpl.toml");
+    std::fs::write(
+        &bad_tpl_path,
+        r#"
+codex_catalog_policy_template = "   "
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+
+[[routes]]
+name = "models"
+match = { path_prefix = "/v1/models" }
+action = "passthrough"
+upstream = "magpie"
+"#,
+    )
+    .unwrap();
+    assert!(Config::load(&bad_tpl_path).is_err());
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn codex_catalog_reviewer_policy_and_route_validation() {
+    fn parse_with(extra_top: &str, reviewer_route: &str) -> Config {
+        let text = format!(
+            r#"{extra_top}
+[upstreams.magpie]
+base_url = "http://127.0.0.1:3425"
+[guards.codex_review]
+model = "gpt-luna"
+[[routes]]
+name = "models"
+match = {{ path_prefix = "/v1/models" }}
+action = "passthrough"
+upstream = "magpie"
+{reviewer_route}
+"#
+        );
+        toml::from_str(&text).unwrap()
+    }
+
+    let default_cfg = parse_with("", "");
+    assert_eq!(default_cfg.codex_catalog_reviewer_policy, "gateway");
+    default_cfg.validate().unwrap();
+
+    let upstream_policy = parse_with("codex_catalog_reviewer_policy = \"upstream\"", "");
+    assert_eq!(upstream_policy.codex_catalog_reviewer_policy, "upstream");
+    upstream_policy.validate().unwrap();
+
+    let bad_policy = parse_with("codex_catalog_reviewer_policy = \"bogus\"", "");
+    assert!(bad_policy.validate().is_err());
+
+    let unmatched = r#"
+[[routes]]
+name = "review"
+match = { model = ["codex-auto-review"] }
+action = "guard"
+guard = "codex_review"
+upstream = "magpie"
+"#;
+    let custom = parse_with("codex_catalog_model = \"custom/reviewer\"", unmatched);
+    assert!(custom.validate().is_err());
+
+    let matched = r#"
+[[routes]]
+name = "review"
+match = { model = ["codex-auto-review", "custom/reviewer"] }
+action = "guard"
+guard = "codex_review"
+upstream = "magpie"
+"#;
+    let custom_ok = parse_with("codex_catalog_model = \"custom/reviewer\"", matched);
+    custom_ok.validate().unwrap();
+
+    let custom_upstream_policy = parse_with(
+        "codex_catalog_model = \"custom/reviewer\"\ncodex_catalog_reviewer_policy = \"upstream\"",
+        unmatched,
+    );
+    assert!(custom_upstream_policy.validate().is_err());
+}

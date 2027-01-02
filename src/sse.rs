@@ -8,6 +8,8 @@ use oxa_sse::Frame;
 #[derive(Default)]
 pub struct SseParser {
     buffer: BytesMut,
+    max_frame_bytes: Option<usize>,
+    overflowed: bool,
 }
 
 impl SseParser {
@@ -15,15 +17,41 @@ impl SseParser {
         Self::default()
     }
 
+    pub fn with_max_frame_bytes(mut self, limit: usize) -> Self {
+        self.max_frame_bytes = Some(limit);
+        self
+    }
+
+    pub fn is_overflowed(&self) -> bool {
+        self.overflowed
+    }
+
     pub fn push(&mut self, chunk: &[u8]) -> Vec<Frame> {
+        if self.overflowed {
+            return Vec::new();
+        }
         self.buffer.extend_from_slice(chunk);
         let mut frames = Vec::new();
         while let Some((end, separator_len)) = find_boundary(&self.buffer) {
-            let block = self.buffer.split_to(end + separator_len);
+            let raw_len = end + separator_len;
+            let block = self.buffer.split_to(raw_len);
+            if self.max_frame_bytes.is_some_and(|limit| raw_len > limit) {
+                self.buffer.clear();
+                self.overflowed = true;
+                return Vec::new();
+            }
             let block = &block[..block.len() - separator_len];
             if let Some(frame) = parse_block(block) {
                 frames.push(frame);
             }
+        }
+        if self
+            .max_frame_bytes
+            .is_some_and(|limit| self.buffer.len() > limit)
+        {
+            self.buffer.clear();
+            self.overflowed = true;
+            return Vec::new();
         }
         frames
     }

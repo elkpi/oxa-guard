@@ -8,7 +8,7 @@ description = "Transparent auto-review gateway for Claude Code, Codex and DeepSe
 
 [dependencies]
 anyhow = "1"
-axum = "0.8.9"
+axum = { version = "0.8.9", features = ["ws"] }
 bytes = "1"
 clap = { version = "4.6", features = ["derive"] }
 flexi_logger = { version = "0.32", default-features = false }
@@ -31,6 +31,7 @@ serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"] }
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

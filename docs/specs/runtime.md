@@ -11,11 +11,14 @@ oxa-guard/
 │   ├── config.rs                  # TOML 结构 + 校验
 │   ├── server.rs                  # axum 路由与 handler
 │   ├── proxy.rs                   # 上游请求、header/query 透传
-│   ├── route.rs                   # route 匹配
+│   ├── route.rs                   # route 匹配 + WS 静态候选规划
+│   ├── websocket.rs               # WS WsPeer/WsMessage、CreateProcessor、AxumPeer、响应 patch
+│   ├── websocket_native.rs        # 原生上游 WS 握手与 NativeWs 状态机
+│   ├── websocket_http.rs          # HttpSse 降级、warmup/full retry/中断与响应转换
 │   ├── pipeline.rs                # 请求/响应生命周期编排
 │   ├── wire.rs                    # serde_json Value patch 工具
 │   ├── sse.rs                     # 异步 SSE frame 拆分 + oxa Frame 编码
-│   ├── models.rs                  # /v1/models 透传
+│   ├── models.rs                  # Codex 模型目录注入（普通 /v1/models 透传在 proxy/server）
 │   ├── metrics.rs                 # Prometheus 指标
 │   └── guards/
 │       ├── mod.rs                 # Guard trait / RoutePlan
@@ -42,7 +45,8 @@ oxa-guard/
 |---|---|---|
 | async runtime | `tokio` | rt-multi-thread / macros / signal / time |
 | HTTP server | `axum` + `hyper` | wildcard path、Stream body |
-| HTTP client | `reqwest`（`default-features = false`, `rustls-tls`, `stream`, `http2`） | 上游转发、SSE stream |
+| HTTP client | `reqwest`（`default-features = false`, `rustls-no-provider`, `stream`, `http2`） | 上游转发、SSE stream |
+| WebSocket | `axum`（`ws` feature）+ `tokio-tungstenite = "=0.29.0"`（`rustls-tls-native-roots`，关闭默认 TLS） | 下游升级、原生上游 WS；不引入 native-tls/openssl |
 | body | `http-body-util`, `bytes`, `futures-util`, `tokio-util` | 流式转发 |
 | JSON | `serde`, `serde_json`（`arbitrary_precision`, `raw_value`） | 原始 JSON patch |
 | TOML | `toml` | 配置 |
@@ -57,7 +61,7 @@ oxa-guard/
 
 ## 3. 构建约束
 
-- `panic = "unwind"`，每个请求包一层 `catch_unwind`；
+- `panic = "unwind"`，HTTP 请求处理入口（`proxy_handler`）与所有经 `ConnectionTracker` 跟踪的 WebSocket 连接任务外层统一包 `catch_unwind`；同时 `logging::init` 安装全局安全 panic hook（只输出固定的 `panic` 事件标识与源码 `location` 文件/行/列号，**绝不输出 panic payload 字符串**，避免默认 panic hook 在 `catch_unwind` 前把请求内容写到 stderr）。panic 时 HTTP 返回 500 并递增 `errors_total`，WS 连接任务记 `connections_total{outcome="error"}`、`errors_total{reason="protocol"}` 并释放 `active` 连接计数与 gauge（`ConnectionTracker` 在 `tokio::spawn` 前创建 RAII guard 并 move 进任务，`close_all` 使用 `send_replace(true)` 持久保存关闭状态供后订阅任务读取）；上游 `reqwest::Error` 返回上层记录前统一调用 `without_url()` 去除 URL 与 query；
 - release：`lto = true`、`codegen-units = 1`、`strip = true`；
 - 静态构建：`rustup target add <target>` + `musl-tools`（原生架构，`scripts/build-static.sh`），或 `cargo-zigbuild`（交叉）；`ring` 含 C/汇编代码，需要对应 target 的 C 编译器；
 - TLS 只用 rustls，不引入 `native-tls` / `openssl`；
@@ -74,6 +78,7 @@ oxa-guard/
 - 对 OpenAI face：返回 `{"error":{"message":"...","type":"...","code":...}}`。
 - 上游 4xx/5xx：原样透传状态码、header、body。
 - 网关自身错误：`400`（请求结构错误）、`413`（body 超限）、`502`（上游连接/转换失败）、`504`（网关内部超时，仅在非 guard 场景）。
+- WebSocket：握手规划失败/候选不唯一返回 `426`；消息级错误返回带 status 的 Responses wrapped error；Close code 使用 `1003`（Binary）、`1008`（并发 create）、`1009`（消息超限）、`1001`（shutdown/timeout）；升级后不自动重放/不切换 transport。详见 [websocket.md](websocket.md)。
 
 ## 5. Header 透传
 
@@ -104,8 +109,9 @@ oxa-guard/
   - `oxa_guard_classifier_total{result,reason}`；
   - `oxa_guard_classifier_duration_seconds`；
   - `oxa_guard_stream_errors_total{route}`；
-  - `oxa_guard_conversion_loss_total{route,reason}`。
-- 日志字段：`session_id`、`client_ip`、`request_id`、route、method、path、source/target face、model（可脱敏）、status、duration、guard、classifier_result；不记录 body。
+  - `oxa_guard_conversion_loss_total{route,reason}`；
+  - WebSocket 指标：`oxa_guard_websocket_connections_total{transport,outcome}`、`oxa_guard_websocket_active_connections{transport}`、`oxa_guard_websocket_fallback_total{reason}`、`oxa_guard_websocket_full_retry_total`、`oxa_guard_websocket_warmup_emulated_total`、`oxa_guard_websocket_interrupt_transport_cancelled_total`、`oxa_guard_websocket_errors_total{reason}`、`oxa_guard_websocket_request_duration_seconds{transport,route,guard}`。
+- 日志字段：`session_id`、`client_ip`、`request_id`、route、method、path、source/target face、model（可脱敏）、status、duration、guard、classifier_result；不记录 body。WebSocket 另见 `websocket_connection` 连接 span（connection_id/session_id/client_ip/path/upstream/transport）与 `websocket_request` 逻辑请求 span（transport/route/guard/耗时）；不记录 payload、response id、previous_response_id、query、认证或 model。
 - 请求日志：命中路由后创建 `request` span（字段 `session_id`、`client_ip`、route、method、path），span 内所有日志（含流式响应后台任务）自动携带这些字段；请求结束输出 `request completed`（`status`、`duration_ms`）。`session_id` 提取顺序与 [guard-claude-safeguards.md](guard-claude-safeguards.md) 的会话关联一致：`X-Magpie-Session` 优先，其次各 agent 会话 header，最后请求 body 的 `metadata.user_id`；缺失时为 `-`。日志中的 `session_id` 可叠加可选配置 `logging.session_id_prefix`（非空时拼在提取到的 `session_id` 前面，默认未配置或为空字符串则保持原值；无会话占位符 `-` 不加前缀），仅影响日志字段，不改变透传或分类器的会话 header。`client_ip` 只记录 IP（不含端口），取值顺序：`X-Forwarded-For` 首个值（按逗号切分后 trim，须解析为合法 IPv4/IPv6）→ `X-Real-IP`（trim 后须为合法 IP）→ TCP 连接对端 IP（通过 `into_make_service_with_connect_info::<SocketAddr>()` 注入）→ `-`；非法代理头忽略，避免日志注入；IPv4-mapped IPv6 形式（如双栈监听到的 `::ffff:127.0.0.1`）统一归一化为 IPv4 格式输出。
 - 日志输出：始终写 stdout；配置 `logging.file` 时按同一 `format` 同时写入本地文件。文件按本地时区轮转（`minutely` / `hourly` / `daily`），实际文件按周期命名（如 `<basename>_<YYYY-MM-DD-HH>.<ext>`），配置的 `file` 路径为指向当前文件的软链接；可叠加单文件大小上限与文件数上限；退出时 flush。详见 [configuration.md](configuration.md)。
 

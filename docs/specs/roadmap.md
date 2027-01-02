@@ -11,6 +11,7 @@
 | M4 | Claude safeguards adapter + classifier + SSE 注入 | Claude Code 端到端通过：notice 消失、flagged 拒绝、not_flagged 放行、超时 fail-closed |
 | M5 | 测试与真实链路 | mock + 真实 Claude Code / Codex / dsh；SSE 中断、多工具、分类器超时覆盖 |
 | M6 | 打包与文档 | 静态二进制、systemd/launchd、Docker、README、隐私说明 |
+| M7 | Codex Responses WebSocket（NativeWs 优先，HttpSse 降级） | M0 C01–C08 verified；WS 规划/状态机/HTTP 转换/集成/观测测试通过；真实 Codex 原生与 HTTP-only 上游验证通过 |
 
 ## 2. 验收总则
 
@@ -35,6 +36,7 @@
 6. **隐私预算**：24k / 2k / 500 字符默认是否接受；分类器看到 transcript 的合规边界。
 7. **Gemini**：dsh 若使用 Gemini provider，v1 只透传、不识别 review；是否需要在 v1 覆盖。
 8. **部署形态**：单机 loopback vs 局域网；TLS 终止位置；systemd/launchd 还是容器。
+9. **Codex Reviewer 模型目录**：默认已通过 `codex_catalog_inject` 在网关侧内存注入 `codex_catalog_model` 解决（需 Codex 配置 `model_catalog_url` 指向网关 `/v1/models`，见 [models.md](models.md)）。可选后续方向：对不配置 `model_catalog_url` 的场景是否基于受控 metadata（`x-openai-subagent = guardian`）扩展识别，待独立评审。
 
 ## 5. 验收清单
 
@@ -45,3 +47,4 @@
 - [ ] Codex reviewer 请求被改写，Codex 接受响应。
 - [ ] 跨协议转换（messages ↔ responses ↔ chat）至少有集成测试覆盖。
 - [ ] 日志无密钥；默认 fail-closed；无递归分类器。
+- [ ] Codex Responses WebSocket：原生 WS 保留 101 metadata、预热/续接/中断；上游不支持 WS 时保持下游 WS 并降级 HTTP/SSE；previous ID 不进 HTTP 上游；消息限制/并发/关闭/背压/观测与隐私通过测试。

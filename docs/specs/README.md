@@ -13,10 +13,11 @@
 | [overview.md](overview.md) | 背景、目标、非目标、方案选择、核心决策 |
 | [architecture.md](architecture.md) | 双表示流水线、请求/响应生命周期、协议转换 |
 | [routing.md](routing.md) | route 表、匹配规则、防递归 |
+| [websocket.md](websocket.md) | Codex Responses WebSocket、NativeWs / HttpSse、预热与中断 |
 | [guard-claude-safeguards.md](guard-claude-safeguards.md) | Claude Code `safeguards` adapter |
 | [guard-dsh-review.md](guard-dsh-review.md) | DeepSeek Harness `REVIEW_POLICY` adapter |
 | [guard-codex-review.md](guard-codex-review.md) | Codex `codex-auto-review` adapter |
-| [models.md](models.md) | `/v1/models` 透传与后续受控目录 |
+| [models.md](models.md) | `/v1/models` 透传与 Codex 模型目录内存注入 |
 | [configuration.md](configuration.md) | 完整 TOML 配置示例与字段说明 |
 | [runtime.md](runtime.md) | Rust 工程结构、依赖、错误处理、安全、可观测性 |
 | [testing.md](testing.md) | 测试策略、M0 抓包清单、真实 agent 验证、覆盖率与增量覆盖率 |

@@ -14,6 +14,7 @@
 - `tests/fixtures/claude_safeguards/`：脱敏的请求、非流式响应、流式 SSE。
 - `tests/fixtures/dsh_review/`：chat / responses / messages 三种 review 请求。
 - `tests/fixtures/codex_review/`：Responses review 请求与响应。
+- WebSocket 与模型目录测试使用测试内联构造的脱敏样例，公共 mock、`ScriptedPeer`、握手服务器与 `recv_timeout`/`text_json`/`close_code` 辅助函数统一放在 `tests/common/mod.rs`。
 - 用 `insta` 快照断言 output frame 序列。
 
 ## 3. 集成测试
@@ -28,11 +29,14 @@
 - `tests/session_prefix_log_test.rs`：配置 `logging.session_id_prefix` 后日志 `session_id` 加前缀（缺省 `-` 不加前缀、warning 继承前缀），上游收到的会话 header 保持原值；`tests/config_test.rs` 覆盖默认值、解析与控制字符拒绝。
 - `tests/client_ip_log_test.rs`：请求日志携带 `client_ip`（`X-Forwarded-For` 首值 / `X-Real-IP` / 对端 socket IP / `-` 回退，非法代理头忽略，请求内 warning 继承 span）。
 - `tests/upstream_auth_test.rs`：upstream 配置 `api_key` 或认证 `headers` 时替换客户端认证头且不透传客户端 AK，未配置时透传，非认证自定义头不影响客户端认证；配置校验错误与日志均不泄露密钥值。
+- `tests/websocket_*_test.rs`：WS 静态规划、消息解析/guard/响应 model patch、原生握手与 NativeWs 状态机、HttpSse warmup/full retry/中断/SSE/JSON/error 转换、真实 socket 集成（101 metadata、426 降级、分片 1009、背压、shutdown、普通 HTTP 回归）与观测/隐私；使用 `ScriptedPeer` 做确定性背压与状态机测试。
+- `tests/codex_catalog_test.rs`：Codex 模型目录注入与策略（默认开启、`gateway` 策略统一覆盖上游 `auto_review_model_override`、`upstream` 策略保留上游 override、自定义 slug 与路由匹配校验、官方 `auto_review` 策略内嵌与自定义覆盖、幂等不重复、非 Codex UA/普通请求纯透传、关闭开关、上游非 2xx 透传、合法 JSON 缺 `models` 或类型错误 502、上游错误日志不含 query、旧客户端 `<0.166` 1 MiB 裁剪保护、自定义 `rewrite_path`、路径尾斜杠与 `/models` 识别、注入指标）。
 
 ## 4. 真实 agent 验证
 
 - Claude Code（2.1.346 或当前版本）：sandbox HOME/XDG，`ANTHROPIC_BASE_URL` 指向网关；验证 notice 消失、危险工具被 flag、正常工具放行、分类器超时被拒。
 - Codex（0.177.3）：sandbox HOME，`model_provider` 指向网关；验证 reviewer 请求 model/effort 被改写、Codex 接受响应。
+- Codex WebSocket（0.180.0 或更新版本）：分别在原生 WS 上游和 HTTP-only 上游上验证主对话、工具调用、auto review、预热、续接、中断、426 回退与关闭；验证增量 `previous_response_id` 不进入 HTTP 上游、全量重试只发一次 POST、响应 model 还原与无重复工具副作用。
 - dsh：安装官方 auto-review，headless `--permission-mode auto --approval-policy never`；验证 review 请求 model 被改写、decision 正常解析。
 
 ## 5. 兼容性回归
@@ -50,6 +54,7 @@ M0 的目标是**确认协议细节**，不是写大量代码。
 | Claude Code 主响应 | 同上，记录非流式 + 流式 | `message_delta` 与 `message_stop` 顺序、`safeguard_results` 注入后 Claude Code 是否接受 |
 | Codex reviewer 请求 | `model_provider.base_url` 指向 capture server，触发 approval review | `model` 是否确为 `codex-auto-review`、`reasoning.effort`、`input` 结构、是否有其他可识别 header |
 | Codex reviewer 响应 | mock upstream 返回不同 `model` 值 | Codex 是否校验响应 model；决定 `restore_response_model` 默认值 |
+| Codex Responses WebSocket（C01–C08） | sandbox Codex + 本地脚本化 WS/HTTP 探针，按 `docs/captures/codex-websocket.md` 执行 | 握手头/101 metadata、主请求、reviewer、预热/续接、中断、原生上游、HttpSse 全链路、426/Close/错误、并发与 >1 MiB 分片；结果与脱敏记录保存在 capture 文档 |
 | dsh auto-review（chat） | dsh provider baseURL 指向 capture server，启用官方 auto-review | `REVIEW_POLICY` 实际字节、system 位置、消息结构、是否流式 |
 | dsh auto-review（responses / messages） | 同上切换 provider 协议 | 三种 wire 的 system 字段位置、reasoning 字段 |
 | models 目录 | 分别请求 magpie `/v1/models` 与 Codex catalog `/v1/models` | 响应 schema、认证要求、UA 差异、context window 字段 |
@@ -57,7 +62,7 @@ M0 的目标是**确认协议细节**，不是写大量代码。
 
 抓包记录放在 `docs/captures/`，必须脱敏：不保留 Authorization、Cookie、完整 cwd/home、token、密钥、用户路径。抓包只用于设计确认，不进入生产配置。
 
-**M0 通过条件**：以上 8 项至少完成 6 项，且 Claude / Codex / dsh 的识别字段有实测依据；否则不进入 M1 大规模实现。
+**M0 通过条件**：经典 8 项至少完成 6 项，且 Claude / Codex / dsh 的识别字段有实测依据；Codex Responses WebSocket 的 C01–C08 必须全部 `verified`（见 `docs/captures/codex-websocket.md`）才进入 WS 实现。
 
 ## 7. 覆盖率与增量（diff）覆盖率
 

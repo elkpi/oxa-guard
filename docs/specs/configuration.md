@@ -3,6 +3,15 @@
 ## 1. 完整示例
 
 ```toml
+# 可选：Codex 模型目录内存注入（默认开启），使 Codex reviewer 默认使用 codex-auto-review 并命中 codex-review 路由
+# codex_catalog_inject = true
+# codex_catalog_model = "codex-auto-review"
+# 可选：分别覆盖内嵌官方（Codex 0.180.0）reviewer 的 policy_template / node_repl_policy，默认使用内嵌值，不写外部文件
+# codex_catalog_policy_template = "..."
+# codex_catalog_node_repl_policy = "..."
+# 可选：reviewer 选择策略，"gateway"（默认，统一覆盖上游 override 由网关指定 reviewer）或 "upstream"（保留上游 override）
+# codex_catalog_reviewer_policy = "gateway"
+
 [server]
 listen = "127.0.0.1:3426"
 max_body_bytes = 33554432            # 32 MiB；超过的 guarded 请求返回 413
@@ -28,11 +37,9 @@ path = "/metrics"
 
 [upstreams.magpie]
 base_url = "http://127.0.0.1:3425"
+supports_websockets = true            # 可选，默认 false；下游 Responses WS 时优先原生上游 WS，不支持则内部降级 HTTP/SSE
 # api_key = "sk-..."                 # 可选：配置后使用网关侧 AK 对接，不再透传客户端 AK；默认不配置则透传客户端认证头
 # [upstreams.magpie.headers]         # 可选：附加/覆盖发往该 upstream 的请求头（如自定义鉴权头）
-
-[upstreams.codex-catalog]
-base_url = "http://127.0.0.1:8317"
 
 [classifiers.default]
 upstream = "magpie"
@@ -64,14 +71,6 @@ restore_response_model = true
 on_error = "fail"
 
 # 路由按 priority 升序匹配，第一个命中生效。
-[[routes]]
-name = "models-codex"
-priority = 5
-match = { path_prefix = "/codex/v1/models" }
-action = "passthrough"
-upstream = "codex-catalog"
-rewrite_path = "/v1/models"
-
 [[routes]]
 name = "models-default"
 priority = 10
@@ -137,16 +136,26 @@ upstream = "magpie"
 
 ## 2. 字段说明
 
+### 顶层模型目录注入配置
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `codex_catalog_inject` | `true` | 对 Codex 模型目录请求（`GET`、路径为 `/models` 或以 `/models` 结尾（忽略末尾 `/`），且 `originator` 以 `codex` 开头，或 query 带 `client_version` 且 `User-Agent` 含 `codex`）在内存中处理 reviewer 模型。非 Codex 的 `/v1/models` 请求保持纯透传。设为 `false` 可整体关闭 |
+| `codex_catalog_model` | `"codex-auto-review"` | 注入的 reviewer 模型 slug；注入条目使用 `visibility = "hide"`、`supported_in_api = true`、`default_reasoning_level = "low"` 与内嵌官方 `model_messages.auto_review` 策略消息等字段。不能为空字符串；上游目录已存在该 `slug` 时不重复注入。上游默认从 `/v1/codex/models` 拉取（若 route 设置了 `rewrite_path` 则使用 `rewrite_path`），原 query 与认证透传，不写本地文件。若配置了 `codex_review` 路由，`codex_catalog_model` 必须包含在其 `match.model` 中（或该路由 `match.model` 为空），否则启动拒绝 |
+| `codex_catalog_policy_template` | 内嵌官方值 | 可选；覆盖注入条目 `model_messages.auto_review.policy_template`（用于 Codex 升级后官方策略模板变更时指定新版本），配置后不能为空/纯空白 |
+| `codex_catalog_node_repl_policy` | 内嵌官方值 | 可选；覆盖注入条目 `model_messages.auto_review.node_repl_policy`，配置后不能为空/纯空白 |
+| `codex_catalog_reviewer_policy` | `"gateway"` | `"gateway"`：网关把目录中其他条目的 `auto_review_model_override` 统一设为 `codex_catalog_model`，确保 Codex 选择网关 reviewer 并命中 `codex_review` 路由；`"upstream"`：保留上游 override 不改动 |
+
 ### `[server]`
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `listen` | `127.0.0.1:3426` | 监听地址；默认只监听 loopback |
-| `max_body_bytes` | 32 MiB | guarded 请求 body 上限，超过返回 413 |
+| `max_body_bytes` | 32 MiB | guarded 请求 body 上限，超过返回 413；也是 WS 单条消息与 HTTP 降级响应/请求 body 上限，WS 超限 Close `1009` |
 | `upstream_connect_timeout` | `10s` | 上游连接超时 |
 | `upstream_read_timeout` | `10m` | 上游响应头/读超时 |
-| `stream_idle_timeout` | `10m` | SSE 两个 chunk 之间的最大间隔 |
-| `shutdown_grace` | `10s` | 退出时等待在途请求的时间 |
+| `stream_idle_timeout` | `10m` | SSE 两个 chunk 或 WS 活动流数据消息之间的最大间隔 |
+| `shutdown_grace` | `10s` | 退出时等待在途请求/已升级 WS 连接关闭的时间；超时后 abort 剩余连接任务 |
 
 ### `[logging]`
 
@@ -171,6 +180,7 @@ upstream = "magpie"
 | `base_url` | 必填 | 上游基础 URL（仅来自配置，不接受请求中的绝对 URL） |
 | `api_key` | 未设置 | 可选；网关侧认证 AK。配置非空值后，所有经此 upstream 的代理请求先移除客户端的 `Authorization` / `x-api-key` / `api-key`，再写入本服务的 `Authorization: Bearer <api_key>` 和 `x-api-key: <api_key>`（兼容两类网关鉴权习惯）；未配置时不改变客户端认证头（原样透传）。分类器 `auth = "config"` 也使用此值 |
 | `headers` | `{}` | 可选字符串表；附加/覆盖发往该 upstream 的请求头。若表内包含认证头（`Authorization` / `x-api-key` / `api-key`，大小写不敏感）或已配置 `api_key`，会先移除客户端的这三类认证头再写入（客户端 AK 不会与网关 AK 混用）；非认证自定义头仅覆盖同名头或追加，不影响客户端认证透传。表内同名 header 最后写入，可覆盖 `api_key` 生成的默认头（如只想发 `x-api-key`，可不配 `api_key` 而只在此写 `x-api-key`） |
+| `supports_websockets` | `false` | 是否声明该 upstream 支持 Responses WebSocket。`true` 时下游 Responses WS 优先原生上游 WS，明确不支持状态（`426`/`404`/`405`/`501`）时网关内部降级 HttpSse；`false` 时直接 HttpSse（Codex 仍通过 WS 连接网关）。只影响下游 WS 路径，不影响普通 HTTP/SSE。详见 [websocket.md](websocket.md) |
 
 ### `[classifiers.<name>]`
 
@@ -212,7 +222,10 @@ upstream = "magpie"
 - `logging.file` 为空字符串、`logging.max_file_size` 为 0 或格式非法、`logging.max_log_files = 0`；
 - `logging.session_id_prefix` 包含换行符等控制字符；
 - `upstreams.<name>.api_key` 为空字符串或不是合法 HTTP header 值；
-- `upstreams.<name>.headers` 包含非法 header 名或非法 header 值。
+- `upstreams.<name>.headers` 包含非法 header 名或非法 header 值；
+- `codex_catalog_inject = true` 时 `codex_catalog_model` 为空字符串或纯空白，或配置了空白的 `codex_catalog_policy_template` / `codex_catalog_node_repl_policy`；
+- `codex_catalog_reviewer_policy` 不是 `"gateway"` 或 `"upstream"`；
+- `codex_catalog_inject = true` 且存在 `guard = "codex_review"` 路由，但所有 `codex_review` 路由的 `match.model` 都不包含 `codex_catalog_model`。
 
 **未知字段处理**：所有配置表（含 `routes` / `routes.match` / `upstreams.*` / `classifiers.*` 等嵌套表）遇到不认识的字段不再拒绝启动，而是忽略该字段，并在日志初始化完成后逐条输出 `WARN` 日志（消息 `unknown config field ignored`，字段 `field` 为完整路径，如 `logging.unknown_log`、`routes[0].match.unknown_match`、`upstreams.magpie.foo`），便于排查配置拼写错误。已知字段的类型错误或非法取值仍按上表拒绝启动；若 `logging.level` 过滤级别高于 `warn`（如 `error`），按日志过滤规则不输出该 warning。
 

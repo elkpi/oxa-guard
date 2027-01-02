@@ -50,8 +50,15 @@ impl LoggingGuard {
 /// also written to a local file with local-time rotation, optional size-based
 /// rotation, and a bounded number of rotated files.
 pub fn init(logging: &LoggingConfig) -> anyhow::Result<LoggingGuard> {
-    let env_filter =
+    install_safe_panic_hook();
+    install_safe_panic_hook();
+    let mut env_filter =
         EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(&logging.level));
+    for directive in ["tungstenite=warn", "tokio_tungstenite=warn"] {
+        if let Ok(directive) = directive.parse() {
+            env_filter = env_filter.add_directive(directive);
+        }
+    }
 
     let (file_writer, file_handle) = match &logging.file {
         Some(path) => {
@@ -195,4 +202,58 @@ mod tests {
         assert_eq!(file_name_format(LogRotation::Hourly), "%Y-%m-%d-%H");
         assert_eq!(file_name_format(LogRotation::Minutely), "%Y-%m-%d-%H-%M");
     }
+}
+
+#[cfg(test)]
+mod safe_panic_tests {
+    use super::*;
+
+    #[test]
+    fn safe_panic_hook_omits_payload_and_keeps_location() {
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let sink = captured.clone();
+        let prev = install_safe_panic_hook_with(Box::new(move |line| {
+            sink.lock().unwrap().push_str(line);
+            sink.lock().unwrap().push('\n');
+        }));
+        let _ = std::panic::catch_unwind(|| panic!("payload-secret-should-not-appear"));
+        std::panic::set_hook(prev);
+
+        let text = captured.lock().unwrap().clone();
+        assert!(text.contains("panicked at"), "expected location in {text}");
+        assert!(text.contains("logging.rs"), "expected file in {text}");
+        assert!(
+            !text.contains("payload-secret-should-not-appear"),
+            "panic hook leaked payload: {text}"
+        );
+    }
+}
+fn safe_panic_line(info: &std::panic::PanicHookInfo<'_>) -> String {
+    match info.location() {
+        Some(loc) => format!(
+            "application panicked at {}:{}:{}",
+            loc.file(),
+            loc.line(),
+            loc.column()
+        ),
+        None => "application panicked at <unknown location>".to_string(),
+    }
+}
+
+/// Installs the safe panic hook once for production. Never prints panic payloads.
+pub fn install_safe_panic_hook() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let _ = install_safe_panic_hook_with(Box::new(|line| tracing::error!("{line}")));
+    });
+}
+
+fn install_safe_panic_hook_with(
+    sink: Box<dyn Fn(&str) + Send + Sync>,
+) -> Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static> {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        sink(&safe_panic_line(info));
+    }));
+    prev
 }
