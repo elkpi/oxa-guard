@@ -141,7 +141,7 @@ upstream = "magpie"
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `codex_catalog_inject` | `true` | 对 Codex 模型目录请求（`GET`、路径为 `/models` 或以 `/models` 结尾（忽略末尾 `/`），且 `originator` 以 `codex` 开头，或 query 带 `client_version` 且 `User-Agent` 含 `codex`）在内存中处理 reviewer 模型。非 Codex 的 `/v1/models` 请求保持纯透传。设为 `false` 可整体关闭 |
-| `codex_catalog_model` | `"codex-auto-review"` | 注入的 reviewer 模型 slug；注入条目使用 `visibility = "hide"`、`supported_in_api = true`、`default_reasoning_level = "low"` 与内嵌官方 `model_messages.auto_review` 策略消息等字段。不能为空字符串；上游目录已存在该 `slug` 时不重复注入。上游默认从 `/v1/codex/models` 拉取（若 route 设置了 `rewrite_path` 则使用 `rewrite_path`），原 query 与认证透传，不写本地文件 |
+| `codex_catalog_model` | `"codex-auto-review"` | 注入的 reviewer 模型 slug；注入条目使用 `visibility = "hide"`、`supported_in_api = true`、`default_reasoning_level = "low"` 与内嵌官方 `model_messages.auto_review` 策略消息等字段。不能为空字符串；上游目录已存在该 `slug` 时不重复注入。上游默认从 `/v1/codex/models` 拉取（若 route 设置了 `rewrite_path` 则使用 `rewrite_path`），原 query 与认证透传，不写本地文件。若配置了 `codex_review` 路由，`codex_catalog_model` 必须包含在其 `match.model` 中（或该路由 `match.model` 为空），否则启动拒绝 |
 | `codex_catalog_policy_template` | 内嵌官方值 | 可选；覆盖注入条目 `model_messages.auto_review.policy_template`（用于 Codex 升级后官方策略模板变更时指定新版本），配置后不能为空/纯空白 |
 | `codex_catalog_node_repl_policy` | 内嵌官方值 | 可选；覆盖注入条目 `model_messages.auto_review.node_repl_policy`，配置后不能为空/纯空白 |
 | `codex_catalog_reviewer_policy` | `"gateway"` | `"gateway"`：网关把目录中其他条目的 `auto_review_model_override` 统一设为 `codex_catalog_model`，确保 Codex 选择网关 reviewer 并命中 `codex_review` 路由；`"upstream"`：保留上游 override 不改动 |

@@ -3,7 +3,7 @@ mod common;
 use common::{close_code, recv_timeout, text_json};
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
@@ -11,6 +11,7 @@ use axum::body::Body;
 use axum::response::Response;
 use axum::routing::any;
 use bytes::Bytes;
+use futures_util::StreamExt;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use oxa_guard::config::Config;
@@ -1593,9 +1594,12 @@ async fn close_common_http(
             reason: String::new(),
         })))
         .await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+    let joined = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("http connection task did not finish after client Close")
+        .expect("http connection task join failed");
+    assert!(joined.is_ok(), "expected clean close, got {joined:?}");
 }
-
 #[tokio::test]
 async fn http_forward_error_records_duration_metric() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1660,7 +1664,7 @@ async fn http_sse_tail_drained_and_connection_reused() {
                 let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
                 tokio::spawn(async move {
                     tx.send(Ok(Bytes::from(head))).await.unwrap();
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                     let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
                 });
                 let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
@@ -1720,4 +1724,490 @@ async fn http_sse_tail_drained_and_connection_reused() {
         ports[0], ports[1],
         "expected keep-alive TCP connection reuse, got ports {ports:?}"
     );
+}
+
+async fn spawn_custom_upstream_router(app: Router) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (port, task)
+}
+
+fn spawn_tracked_http(
+    port: u16,
+    max_body_bytes: usize,
+    metrics: &Arc<oxa_guard::metrics::Metrics>,
+) -> (
+    common::ScriptedPeerHandle,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<Result<(), WsConnectionError>>,
+) {
+    let (processor, config) = processor_and_config(port, max_body_bytes);
+    let (downstream, handle) = common::scripted_peer(32);
+    let proxy = Arc::new(Proxy::new(&config).unwrap());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(run_http_connection(
+        downstream,
+        processor,
+        proxy,
+        metrics.clone(),
+        shutdown_rx,
+    ));
+    (handle, shutdown_tx, task)
+}
+
+fn sse_response(events: Vec<Value>) -> axum::response::Response {
+    axum::response::Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .body(Body::from(sse_payload(&events)))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn http_stale_or_unknown_interrupt_does_not_cancel_active_stream() {
+    let (port, _requests, cancel, tx, mock_task) =
+        spawn_sse_streaming(sse_block(&created_event("resp_live"))).await;
+    let metrics = Arc::new(oxa_guard::metrics::Metrics::new());
+    let (mut handle, _shutdown, task) = spawn_tracked_http(port, 32 * 1024 * 1024, &metrics);
+
+    handle.push(common::text_message(create_payload())).await;
+    assert_eq!(
+        text_json(&recv_timeout(&mut handle).await)["type"],
+        "response.created"
+    );
+
+    handle
+        .push(common::text_message(json!({
+            "type": "response.interrupt", "response_id": "resp_OLD_OTHER", "mode": "discard_partial_items"
+        })))
+        .await;
+    let failed = text_json(&recv_timeout(&mut handle).await);
+    assert_eq!(failed["type"], "response.interrupt.failed");
+    assert!(
+        !cancel.load(Ordering::SeqCst),
+        "stale interrupt must NOT cancel active upstream HTTP"
+    );
+
+    tx.send(sse_block(&completed_event("resp_live")))
+        .await
+        .unwrap();
+    let completed = text_json(&recv_timeout(&mut handle).await);
+    assert_eq!(
+        completed["type"], "response.completed",
+        "active stream must reach completed, got {completed}"
+    );
+
+    close_common_http(&mut handle, task).await;
+    drop(tx);
+    mock_task.abort();
+
+    // Interrupt while upstream response headers are still pending -> failed, request still completes.
+    let pending_headers = Arc::new(tokio::sync::Notify::new());
+    let notify_h = pending_headers.clone();
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let posts_h = post_count.clone();
+    let app = Router::new().fallback(any(move || {
+        let notify = notify_h.clone();
+        let posts = posts_h.clone();
+        async move {
+            posts.fetch_add(1, Ordering::SeqCst);
+            notify.notified().await;
+            sse_response(vec![
+                created_event("resp_after_hdr"),
+                completed_event("resp_after_hdr"),
+            ])
+        }
+    }));
+    let (port, mock_task) = spawn_custom_upstream_router(app).await;
+    let metrics = Arc::new(oxa_guard::metrics::Metrics::new());
+    let (mut handle, _shutdown, task) = spawn_tracked_http(port, 32 * 1024 * 1024, &metrics);
+    handle.push(common::text_message(create_payload())).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    handle
+        .push(common::text_message(json!({
+            "type": "response.interrupt", "response_id": "resp_whatever", "mode": "discard_partial_items"
+        })))
+        .await;
+    assert_eq!(
+        text_json(&recv_timeout(&mut handle).await)["type"],
+        "response.interrupt.failed"
+    );
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+    pending_headers.notify_waiters();
+    assert_eq!(
+        text_json(&recv_timeout(&mut handle).await)["type"],
+        "response.created"
+    );
+    assert_eq!(
+        text_json(&recv_timeout(&mut handle).await)["type"],
+        "response.completed"
+    );
+    close_common_http(&mut handle, task).await;
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn http_pending_headers_rejects_second_create_with_1008_and_cancels_on_close() {
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let posts_h = post_count.clone();
+    let app = Router::new().fallback(any(move || {
+        let posts = posts_h.clone();
+        async move {
+            posts.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            sse_response(vec![created_event("slow"), completed_event("slow")])
+        }
+    }));
+    let (port, mock_task) = spawn_custom_upstream_router(app).await;
+    let metrics = Arc::new(oxa_guard::metrics::Metrics::new());
+    let (mut handle, _shutdown, task) = spawn_tracked_http(port, 32 * 1024 * 1024, &metrics);
+    handle.push(common::text_message(create_payload())).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    handle.push(common::text_message(create_payload())).await;
+    let msg = recv_timeout(&mut handle).await;
+    assert_eq!(
+        close_code(&msg),
+        Some(1008),
+        "expected Close 1008 for create during pending headers, got {msg:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("task must finish")
+        .unwrap()
+        .unwrap_err();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        1,
+        "second create must not reach upstream as another POST"
+    );
+    mock_task.abort();
+
+    let app2 = Router::new().fallback(any(|| async {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        sse_response(vec![created_event("late"), completed_event("late")])
+    }));
+    let (port2, mock_task2) = spawn_custom_upstream_router(app2).await;
+    let metrics2 = Arc::new(oxa_guard::metrics::Metrics::new());
+    let (mut handle2, _shutdown2, task2) = spawn_tracked_http(port2, 32 * 1024 * 1024, &metrics2);
+    handle2.push(common::text_message(create_payload())).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    handle2
+        .push(WsMessage::Close(Some(WsClose {
+            code: 1000,
+            reason: String::new(),
+        })))
+        .await;
+    let joined = tokio::time::timeout(Duration::from_secs(2), task2)
+        .await
+        .expect("task must finish promptly after client Close during pending headers")
+        .unwrap();
+    assert!(joined.is_ok(), "client close is clean: {joined:?}");
+    let late = tokio::time::timeout(Duration::from_millis(200), handle2.next()).await;
+    assert!(
+        !matches!(late, Ok(Some(_))),
+        "no late message after Close, got {late:?}"
+    );
+    mock_task2.abort();
+}
+
+#[tokio::test]
+async fn http_json_status_failed_incomplete_are_not_converted_to_completed() {
+    for (status, expected_type) in [
+        ("completed", "response.completed"),
+        ("failed", "response.failed"),
+        ("incomplete", "response.incomplete"),
+    ] {
+        let body = serde_json::to_vec(&json!({
+            "id": format!("resp_{status}"), "model": "gpt", "status": status,
+            "output": [],
+            "error": if status == "failed" { json!({"message":"boom","type":"server_error"}) } else { Value::Null },
+            "incomplete_details": if status == "incomplete" { json!({"reason":"max_output_tokens"}) } else { Value::Null }
+        }))
+        .unwrap();
+        let app = Router::new().fallback(any(move || {
+            let body = body.clone();
+            async move {
+                axum::response::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap()
+            }
+        }));
+        let (port, mock_task) = spawn_custom_upstream_router(app).await;
+        let metrics = Arc::new(oxa_guard::metrics::Metrics::new());
+        let (mut handle, _shutdown, task) = spawn_tracked_http(port, 32 * 1024 * 1024, &metrics);
+        handle.push(common::text_message(create_payload())).await;
+        let mut types = Vec::new();
+        loop {
+            let event = text_json(&recv_timeout(&mut handle).await);
+            let ty = event["type"].as_str().unwrap().to_string();
+            let terminal = matches!(
+                ty.as_str(),
+                "response.completed" | "response.failed" | "response.incomplete" | "error"
+            );
+            if ty == "response.failed" {
+                assert_eq!(event["response"]["status"], "failed");
+            }
+            types.push(ty.clone());
+            if terminal {
+                assert_eq!(
+                    ty, expected_type,
+                    "status={status} produced wrong terminal event: {types:?}"
+                );
+                break;
+            }
+        }
+        assert!(!types.contains(&"response.completed".to_string()) || status == "completed");
+        close_common_http(&mut handle, task).await;
+        mock_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn http_sse_enforces_frame_and_message_size_limits() {
+    let big_delta =
+        sse_block(&json!({"type":"response.output_text.delta","delta":"y".repeat(1800)}));
+    let mut payload = sse_block(&created_event("big")).to_vec();
+    payload.extend_from_slice(&big_delta);
+    let app = Router::new().fallback(any(move || {
+        let payload = payload.clone();
+        async move {
+            axum::response::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(payload))
+                .unwrap()
+        }
+    }));
+    let (port, mock_task) = spawn_custom_upstream_router(app).await;
+    let metrics = Arc::new(oxa_guard::metrics::Metrics::new());
+    let (mut handle, _s, task) = spawn_tracked_http(port, 1024, &metrics);
+    handle.push(common::text_message(create_payload())).await;
+    let mut got_close = None;
+    for _ in 0..4 {
+        let msg = recv_timeout(&mut handle).await;
+        if let Some(code) = close_code(&msg) {
+            got_close = Some(code);
+            break;
+        }
+    }
+    assert_eq!(
+        got_close,
+        Some(1009),
+        "expected Close 1009 for oversized SSE frame"
+    );
+    let _ = task.await;
+    mock_task.abort();
+
+    let mut partial = b"data: ".to_vec();
+    partial.extend_from_slice(&vec![b'x'; 1600]);
+    let app2 = Router::new().fallback(any(move || {
+        let partial = partial.clone();
+        async move {
+            axum::response::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(partial))
+                .unwrap()
+        }
+    }));
+    let (port2, mock_task2) = spawn_custom_upstream_router(app2).await;
+    let metrics2 = Arc::new(oxa_guard::metrics::Metrics::new());
+    let (mut handle2, _s2, task2) = spawn_tracked_http(port2, 1024, &metrics2);
+    handle2.push(common::text_message(create_payload())).await;
+    let mut got_close2 = None;
+    for _ in 0..4 {
+        let msg = recv_timeout(&mut handle2).await;
+        if let Some(code) = close_code(&msg) {
+            got_close2 = Some(code);
+            break;
+        }
+    }
+    assert_eq!(
+        got_close2,
+        Some(1009),
+        "expected Close 1009 for oversized unterminated SSE frame"
+    );
+    let _ = task2.await;
+    mock_task2.abort();
+}
+
+#[tokio::test]
+async fn http_sse_eof_flushes_unterminated_final_frame() {
+    let tail = format!("data: {}", completed_event("resp_tail"));
+    let mut body = sse_block(&created_event("resp_tail")).to_vec();
+    body.extend_from_slice(tail.as_bytes());
+    let app = Router::new().fallback(any(move || {
+        let body = body.clone();
+        async move {
+            axum::response::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(body))
+                .unwrap()
+        }
+    }));
+    let (port, mock_task) = spawn_custom_upstream_router(app).await;
+    let metrics = Arc::new(oxa_guard::metrics::Metrics::new());
+    let (mut handle, _s, task) = spawn_tracked_http(port, 32 * 1024 * 1024, &metrics);
+    handle.push(common::text_message(create_payload())).await;
+    assert_eq!(
+        text_json(&recv_timeout(&mut handle).await)["type"],
+        "response.created"
+    );
+    let last = text_json(&recv_timeout(&mut handle).await);
+    assert_eq!(
+        last["type"], "response.completed",
+        "unterminated final SSE block must be flushed on EOF: {last}"
+    );
+    close_common_http(&mut handle, task).await;
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn http_drain_phase_new_create_switches_without_waiting_for_tail() {
+    let posts = Arc::new(AtomicUsize::new(0));
+    let posts_h = posts.clone();
+    let app = Router::new().fallback(any(move || {
+        let posts = posts_h.clone();
+        async move {
+            let n = posts.fetch_add(1, Ordering::SeqCst);
+            let head = [
+                sse_block(&created_event(&format!("turn_{n}"))),
+                sse_block(&completed_event(&format!("turn_{n}"))),
+            ]
+            .concat();
+            let stream = if n == 0 {
+                // First turn leaves its tail hanging for 3s.
+                futures_util::stream::once(async move {
+                    Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(head))
+                })
+                .chain(futures_util::stream::pending())
+                .boxed()
+            } else {
+                futures_util::stream::once(async move {
+                    Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(head))
+                })
+                .boxed()
+            };
+            Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        }
+    }));
+    let (port, mock_task) = spawn_custom_upstream_router(app).await;
+    let metrics = Arc::new(oxa_guard::metrics::Metrics::new());
+    let (mut handle, _s, task) = spawn_tracked_http(port, 32 * 1024 * 1024, &metrics);
+
+    handle.push(text_message_create()).await;
+    assert_eq!(
+        text_json(&common::recv_timeout(&mut handle).await)["type"],
+        "response.created"
+    );
+    assert_eq!(
+        text_json(&common::recv_timeout(&mut handle).await)["type"],
+        "response.completed"
+    );
+
+    let start = std::time::Instant::now();
+    handle.push(text_message_create()).await;
+    assert_eq!(
+        text_json(&common::recv_timeout(&mut handle).await)["type"],
+        "response.created"
+    );
+    assert_eq!(
+        text_json(&common::recv_timeout(&mut handle).await)["type"],
+        "response.completed"
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(600),
+        "second create waited on old tail drain: {:?}",
+        start.elapsed()
+    );
+
+    close_common_http(&mut handle, task).await;
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn http_sse_tail_drain_does_not_block_ping_or_duration() {
+    let head = [
+        sse_block(&created_event("drain")),
+        sse_block(&completed_event("drain")),
+    ]
+    .concat();
+    let app = Router::new().fallback(any(move || {
+        let head = head.clone();
+        async move {
+            let stream = futures_util::stream::once(async move {
+                Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(head))
+            })
+            .chain(futures_util::stream::pending());
+            axum::response::Response::builder()
+                .status(200)
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(stream))
+                .unwrap()
+        }
+    }));
+    let (port, mock_task) = spawn_custom_upstream_router(app).await;
+    let metrics = Arc::new(oxa_guard::metrics::Metrics::new());
+    let (mut handle, _s, task) = spawn_tracked_http(port, 32 * 1024 * 1024, &metrics);
+    handle.push(common::text_message(create_payload())).await;
+    assert_eq!(
+        text_json(&recv_timeout(&mut handle).await)["type"],
+        "response.created"
+    );
+    assert_eq!(
+        text_json(&recv_timeout(&mut handle).await)["type"],
+        "response.completed"
+    );
+    handle
+        .push(WsMessage::Ping(bytes::Bytes::from_static(b"ping")))
+        .await;
+    let t = std::time::Instant::now();
+    let pong = recv_timeout(&mut handle).await;
+    let elapsed = t.elapsed();
+    assert!(
+        matches!(pong, WsMessage::Pong(_)),
+        "expected Pong, got {pong:?}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "Ping was blocked by tail drain: {elapsed:?}"
+    );
+    let text = metrics.encode();
+    assert!(
+        text.contains("oxa_guard_websocket_request_duration_seconds_count"),
+        "{text}"
+    );
+    close_common_http(&mut handle, task).await;
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn http_invalid_generate_and_previous_types_are_rejected_400() {
+    for extra in [
+        json!({"generate": "false"}),
+        json!({"previous_response_id": 42}),
+    ] {
+        let processor = processor(32 * 1024 * 1024);
+        let mut payload = json!({"type": "response.create", "model": "gpt", "input": []});
+        for (k, v) in extra.as_object().unwrap() {
+            payload[k] = v.clone();
+        }
+        let data = create_data(&processor, payload);
+        let create = unwrap_create(data);
+        let err = prepare_http_action(&processor, &create).unwrap_err();
+        assert_eq!(
+            err.status(),
+            StatusCode::BAD_REQUEST,
+            "invalid field type must be 400"
+        );
+    }
 }

@@ -1,10 +1,12 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::Request;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
 use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -13,12 +15,12 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
 use crate::metrics::Metrics;
-use crate::proxy::{Proxy, filter_request_headers, read_limited_body};
+use crate::proxy::{Proxy, ProxyError, filter_request_headers};
 use crate::sse::SseParser;
 use crate::websocket::{
     ClientData, CreateProcessor, LogicalRequestGuard, PreparedCreate, ResponseRewrite, WsClose,
-    WsConnectionError, WsMessage, WsPeer, WsRequestError, is_terminal_event, patch_response_event,
-    record_websocket_connection_finished,
+    WsConnectionError, WsMessage, WsPeer, WsRequestError, is_terminal_event,
+    logical_outcome_for_terminal, patch_response_event, record_websocket_connection_finished,
 };
 
 const WS_ONLY_HEADERS: [&str; 5] = [
@@ -69,6 +71,7 @@ pub struct HttpResponseConverter {
     rewrite: ResponseRewrite,
     created: Option<Value>,
     saw_terminal: bool,
+    max_frame_bytes: usize,
 }
 
 impl HttpResponseConverter {
@@ -78,7 +81,14 @@ impl HttpResponseConverter {
             rewrite: response,
             created: None,
             saw_terminal: false,
+            max_frame_bytes: usize::MAX,
         }
+    }
+
+    pub fn with_max_frame_bytes(mut self, limit: usize) -> Self {
+        self.max_frame_bytes = limit;
+        self.parser = std::mem::take(&mut self.parser).with_max_frame_bytes(limit);
+        self
     }
 
     pub fn metadata_event(headers: &HeaderMap) -> Option<Value> {
@@ -97,10 +107,26 @@ impl HttpResponseConverter {
     }
 
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<ConvertedEvent>, WsConnectionError> {
+        if self.parser.is_overflowed() {
+            return Err(WsConnectionError::MessageTooLarge);
+        }
         let frames = self.parser.push(chunk);
+        if self.parser.is_overflowed() {
+            return Err(WsConnectionError::MessageTooLarge);
+        }
         let mut events = Vec::new();
         for frame in frames {
+            // Once a terminal event is produced in this chunk, remaining bytes belong to the tail drain.
+            if self.saw_terminal {
+                break;
+            }
             events.extend(self.push_frame(frame)?);
+        }
+        if events
+            .iter()
+            .any(|event| event.payload.len() > self.max_frame_bytes)
+        {
+            return Err(WsConnectionError::MessageTooLarge);
         }
         Ok(events)
     }
@@ -139,6 +165,9 @@ impl HttpResponseConverter {
             } else {
                 (value, Bytes::copy_from_slice(&frame.data))
             };
+        if payload.len() > self.max_frame_bytes {
+            return Err(WsConnectionError::MessageTooLarge);
+        }
         let terminal = is_terminal_event(&value);
         if is_created && self.created.is_none() {
             self.created = Some(value.clone());
@@ -153,12 +182,15 @@ impl HttpResponseConverter {
         }])
     }
 
-    pub fn finish(mut self) -> Result<(), WsConnectionError> {
-        if let Some(frame) = self.parser.finish() {
-            self.push_frame(frame)?;
+    pub fn finish(mut self) -> Result<Vec<ConvertedEvent>, WsConnectionError> {
+        let mut events = Vec::new();
+        if !self.saw_terminal
+            && let Some(frame) = self.parser.finish()
+        {
+            events.extend(self.push_frame(frame)?);
         }
         if self.saw_terminal {
-            Ok(())
+            Ok(events)
         } else {
             Err(WsConnectionError::Protocol(
                 "SSE stream ended before terminal event".to_string(),
@@ -184,31 +216,71 @@ impl HttpResponseConverter {
                 "JSON response is missing id".to_string(),
             ));
         }
+        let status = object
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("completed");
         let mut events = vec![json_converted_event(
             json!({"type": "response.created", "response": response.clone()}),
             &rewrite,
             false,
         )?];
-        if let Some(items) = object.get("output").and_then(Value::as_array) {
-            for item in items {
-                if !item.is_object() {
-                    return Err(WsConnectionError::Protocol(
-                        "JSON response output item must be an object".to_string(),
-                    ));
+        match status {
+            "completed" => {
+                if let Some(items) = object.get("output").and_then(Value::as_array) {
+                    for (index, item) in items.iter().enumerate() {
+                        if !item.is_object() {
+                            return Err(WsConnectionError::Protocol(
+                                "JSON response output item must be an object".to_string(),
+                            ));
+                        }
+                        events.push(json_converted_event(
+                            json!({"type": "response.output_item.done", "output_index": index, "item": item.clone()}),
+                            &rewrite,
+                            false,
+                        )?);
+                    }
                 }
                 events.push(json_converted_event(
-                    json!({"type": "response.output_item.done", "item": item.clone()}),
+                    json!({"type": "response.completed", "response": response}),
                     &rewrite,
-                    false,
+                    true,
                 )?);
+                Ok(events)
             }
+            "failed" => {
+                events.push(json_converted_event(
+                    json!({"type": "response.failed", "response": response}),
+                    &rewrite,
+                    true,
+                )?);
+                Ok(events)
+            }
+            "incomplete" | "cancelled" => {
+                let mut body = response.clone();
+                if status == "cancelled"
+                    && let Some(resp_obj) = body.as_object_mut()
+                {
+                    let details = resp_obj
+                        .entry("incomplete_details")
+                        .or_insert_with(|| json!({}));
+                    if let Some(details_obj) = details.as_object_mut() {
+                        details_obj
+                            .entry("reason")
+                            .or_insert_with(|| Value::String("cancelled".to_string()));
+                    }
+                }
+                events.push(json_converted_event(
+                    json!({"type": "response.incomplete", "response": body}),
+                    &rewrite,
+                    true,
+                )?);
+                Ok(events)
+            }
+            _ => Err(WsConnectionError::Protocol(
+                "upstream JSON response status is not terminal".to_string(),
+            )),
         }
-        events.push(json_converted_event(
-            json!({"type": "response.completed", "response": response}),
-            &rewrite,
-            true,
-        )?);
-        Ok(events)
     }
 }
 
@@ -264,6 +336,33 @@ pub fn prepare_http_action(
     processor: &CreateProcessor,
     create: &PreparedCreate,
 ) -> Result<HttpCreateAction, WsRequestError> {
+    let object = create.value.as_object().ok_or_else(|| {
+        WsRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "request message must be a JSON object",
+        )
+    })?;
+
+    if let Some(generate) = object.get("generate")
+        && !generate.is_boolean()
+    {
+        return Err(WsRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "generate must be a boolean",
+        ));
+    }
+    if let Some(previous) = object.get("previous_response_id")
+        && !(previous.is_string() || previous.is_null())
+    {
+        return Err(WsRequestError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "previous_response_id must be a string or null",
+        ));
+    }
+
     if create.value.get("generate").and_then(Value::as_bool) == Some(false) {
         let id = format!(
             "resp_local_warmup_{}",
@@ -302,13 +401,6 @@ pub fn prepare_http_action(
         });
     }
 
-    let Some(object) = create.value.as_object() else {
-        return Err(WsRequestError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "request message must be a JSON object",
-        ));
-    };
     let mut body_object = object.clone();
     body_object.remove("type");
     body_object.remove("generate");
@@ -389,18 +481,44 @@ fn strip_openai_beta_ws_tokens(headers: &mut HeaderMap) {
     }
 }
 
-enum HttpOutcome {
-    Idle,
-    Interrupted {
-        created: Value,
-        response_id: String,
-        rewrite: ResponseRewrite,
+enum InflightExit {
+    ToIdle,
+    CloseConnection,
+    SwitchToCreate(Box<PreparedCreate>),
+}
+
+type UpstreamSendFuture =
+    Pin<Box<dyn Future<Output = Result<reqwest::Response, ProxyError>> + Send>>;
+type ByteStream =
+    Pin<Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>>;
+
+enum StreamMode {
+    Sse(HttpResponseConverter),
+    Json(BytesMut, Option<Value>),
+    ErrorBody(StatusCode, HeaderMap, BytesMut),
+    Draining { drained: usize },
+}
+
+enum InflightSource {
+    Sending(UpstreamSendFuture),
+    Body {
+        stream: ByteStream,
+        mode: StreamMode,
     },
-    InterruptFailed {
-        response_id: String,
-    },
-    Closed,
-    Shutdown,
+    Done,
+}
+
+enum UpstreamStep {
+    Headers(Result<reqwest::Response, ProxyError>),
+    Chunk(Option<Result<bytes::Bytes, reqwest::Error>>),
+}
+
+async fn poll_upstream_once(source: &mut InflightSource) -> UpstreamStep {
+    match source {
+        InflightSource::Sending(fut) => UpstreamStep::Headers(fut.as_mut().await),
+        InflightSource::Body { stream, .. } => UpstreamStep::Chunk(stream.next().await),
+        InflightSource::Done => std::future::pending::<UpstreamStep>().await,
+    }
 }
 
 pub async fn run_http_connection<D: WsPeer>(
@@ -448,6 +566,9 @@ async fn run_http_connection_inner<D: WsPeer>(
                     Ok(None) => return Ok(()),
                     Err(error) => {
                         metrics.errors_total.inc();
+                        if matches!(error, WsConnectionError::MessageTooLarge) {
+                            let _ = send_close(&mut downstream, 1009, "message too big").await;
+                        }
                         return Err(error);
                     }
                 };
@@ -473,107 +594,24 @@ async fn run_http_connection_inner<D: WsPeer>(
                                 send_json_value(&mut downstream, &interrupt_failed(&response_id))
                                     .await?;
                             }
-                            ClientData::Create(create) => {
-                                metrics.requests_total.inc();
-                                let request_guard =
-                                    LogicalRequestGuard::new(&metrics, "http_sse", &create.route);
-                                let action = match prepare_http_action(&processor, &create) {
-                                    Ok(action) => action,
-                                    Err(error) => {
-                                        metrics.errors_total.inc();
-                                        send_json_value(
-                                            &mut downstream,
-                                            &error.to_wrapped_error(),
-                                        )
-                                        .await?;
-                                        continue;
-                                    }
-                                };
-                                match action {
-                                    HttpCreateAction::Warmup { created, completed } => {
-                                        metrics.record_websocket_warmup_emulated();
-                                        send_json_value(&mut downstream, &created).await?;
-                                        send_json_value(&mut downstream, &completed).await?;
-                                        request_guard.finish();
-                                    }
-                                    HttpCreateAction::FullRetry { error } => {
-                                        metrics.record_websocket_full_retry();
-                                        send_json_value(&mut downstream, &error).await?;
-                                        request_guard.finish();
-                                    }
-                                    HttpCreateAction::Forward { request } => {
-                                        let route = create.route.clone();
-                                        let upstream = match proxy.forward_upstream(request, &route).await {
-                                            Ok(upstream) => upstream,
-                                            Err(_) => {
-                                                metrics.errors_total.inc();
-                                                send_ws_error(
-                                                    &mut downstream,
-                                                    StatusCode::BAD_GATEWAY,
-                                                    "upstream_error",
-                                                    "upstream request failed",
-                                                )
-                                                .await?;
-                                                continue;
-                                            }
-                                        };
-                                        let mut stream_shutdown = shutdown.clone();
-                                        let ctx = HttpStreamContext {
-                                            rewrite: create.response.clone(),
-                                            max_body_bytes,
-                                            processor: &processor,
-                                            metrics: &metrics,
-                                            shutdown: &mut stream_shutdown,
-                                        };
-                                        let outcome =
-                                            drive_http_response(&mut downstream, upstream, ctx)
-                                                .await?;
-                                        match outcome {
-                                            HttpOutcome::Idle => {
-                                                request_guard.finish();
-                                            }
-                                            HttpOutcome::Closed => {
-                                                return Ok(());
-                                            }
-                                            HttpOutcome::Shutdown => {
-                                                metrics.record_websocket_error("shutdown");
-                                                return Ok(());
-                                            }
-                                            HttpOutcome::Interrupted {
-                                                created,
-                                                response_id,
-                                                rewrite,
-                                            } => {
-                                                metrics.record_websocket_interrupt_transport_cancelled();
-                                                match interrupted_events(
-                                                    &created,
-                                                    &response_id,
-                                                    &rewrite,
-                                                ) {
-                                                    Ok([accepted, incomplete]) => {
-                                                        send_json_value(&mut downstream, &accepted).await?;
-                                                        send_json_value(&mut downstream, &incomplete).await?;
-                                                    }
-                                                    Err(error) => {
-                                                        metrics.errors_total.inc();
-                                                        tracing::warn!(%error, "failed to build interrupted events");
-                                                        send_json_value(
-                                                            &mut downstream,
-                                                            &interrupt_failed(&response_id),
-                                                        )
-                                                        .await?;
-                                                    }
-                                                }
-                                                request_guard.finish();
-                                            }
-                                            HttpOutcome::InterruptFailed { response_id } => {
-                                                send_json_value(
-                                                    &mut downstream,
-                                                    &interrupt_failed(&response_id),
-                                                )
-                                                .await?;
-                                                request_guard.finish();
-                                            }
+                            ClientData::Create(mut create) => {
+                                loop {
+                                    match handle_create(
+                                        &mut downstream,
+                                        &processor,
+                                        &proxy,
+                                        create,
+                                        &shutdown,
+                                        &metrics,
+                                        max_body_bytes,
+                                    )
+                                    .await?
+                                    {
+                                        InflightExit::ToIdle => break,
+                                        InflightExit::CloseConnection => return Ok(()),
+                                        InflightExit::SwitchToCreate(next) => {
+                                            create = next;
+                                            continue;
                                         }
                                     }
                                 }
@@ -598,299 +636,513 @@ async fn run_http_connection_inner<D: WsPeer>(
     }
 }
 
-struct HttpStreamContext<'a> {
-    rewrite: ResponseRewrite,
+fn finish_guard(guard: &mut Option<LogicalRequestGuard>, outcome: &str) {
+    if let Some(guard) = guard.take() {
+        guard.finish_with(outcome);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_create<D: WsPeer>(
+    downstream: &mut D,
+    processor: &CreateProcessor,
+    proxy: &Arc<Proxy>,
+    create: Box<PreparedCreate>,
+    shutdown: &watch::Receiver<bool>,
+    metrics: &Arc<Metrics>,
     max_body_bytes: usize,
-    processor: &'a CreateProcessor,
-    metrics: &'a Metrics,
-    shutdown: &'a mut watch::Receiver<bool>,
+) -> Result<InflightExit, WsConnectionError> {
+    metrics.requests_total.inc();
+    let request_guard = LogicalRequestGuard::new(metrics, "http_sse", &create.route);
+    let action = match prepare_http_action(processor, &create) {
+        Ok(action) => action,
+        Err(error) => {
+            metrics.errors_total.inc();
+            send_json_value(downstream, &error.to_wrapped_error()).await?;
+            request_guard.finish_with("failed");
+            return Ok(InflightExit::ToIdle);
+        }
+    };
+    match action {
+        HttpCreateAction::Warmup { created, completed } => {
+            metrics.record_websocket_warmup_emulated();
+            send_json_value(downstream, &created).await?;
+            send_json_value(downstream, &completed).await?;
+            request_guard.finish();
+            Ok(InflightExit::ToIdle)
+        }
+        HttpCreateAction::FullRetry { error } => {
+            metrics.record_websocket_full_retry();
+            send_json_value(downstream, &error).await?;
+            request_guard.finish();
+            Ok(InflightExit::ToIdle)
+        }
+        HttpCreateAction::Forward { request } => {
+            let route = create.route.clone();
+            let rewrite = create.response.clone();
+            drive_inflight(
+                downstream,
+                processor,
+                proxy,
+                request,
+                &route,
+                rewrite,
+                shutdown.clone(),
+                metrics,
+                request_guard,
+                max_body_bytes,
+            )
+            .await
+        }
+    }
 }
 
-async fn drive_http_response<D: WsPeer>(
+#[allow(clippy::too_many_arguments)]
+async fn drive_inflight<D: WsPeer>(
     downstream: &mut D,
-    upstream: reqwest::Response,
-    ctx: HttpStreamContext<'_>,
-) -> Result<HttpOutcome, WsConnectionError> {
-    let status = upstream.status();
-    let headers = upstream.headers().clone();
-    if !status.is_success() {
-        ctx.metrics.errors_total.inc();
-        let body = match read_limited_body(upstream, ctx.max_body_bytes).await {
-            Ok(Some(body)) => body,
-            _ => Bytes::new(),
-        };
-        let event = http_wrapped_error(status, &headers, &body);
-        send_json_value(downstream, &event).await?;
-        return Ok(HttpOutcome::Idle);
-    }
-    let content_type = headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let metadata = HttpResponseConverter::metadata_event(&headers);
-    if content_type.starts_with("text/event-stream") {
-        let converter = HttpResponseConverter::new(ctx.rewrite.clone());
-        if let Some(metadata) = metadata {
-            send_json_value(downstream, &metadata).await?;
-        }
-        return drive_sse_stream(downstream, upstream, converter, ctx).await;
-    }
-    if content_type.starts_with("application/json") {
-        let body = match read_limited_body(upstream, ctx.max_body_bytes).await {
-            Ok(Some(body)) => body,
-            Ok(None) => {
-                ctx.metrics.errors_total.inc();
-                send_ws_error(
-                    downstream,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "response_too_large",
-                    "upstream response body too large",
-                )
-                .await?;
-                return Ok(HttpOutcome::Idle);
-            }
-            Err(_) => {
-                ctx.metrics.errors_total.inc();
-                send_ws_error(
-                    downstream,
-                    StatusCode::BAD_GATEWAY,
-                    "upstream_error",
-                    "upstream response body read failed",
-                )
-                .await?;
-                return Ok(HttpOutcome::Idle);
-            }
-        };
-        let value: Value = match serde_json::from_slice(&body) {
-            Ok(value) => value,
-            Err(_) => {
-                ctx.metrics.errors_total.inc();
-                send_ws_error(
-                    downstream,
-                    StatusCode::BAD_GATEWAY,
-                    "upstream_response_invalid",
-                    "upstream response is not valid JSON",
-                )
-                .await?;
-                return Ok(HttpOutcome::Idle);
-            }
-        };
-        let events = match HttpResponseConverter::from_json(value, ctx.rewrite) {
-            Ok(events) => events,
-            Err(_) => {
-                ctx.metrics.errors_total.inc();
-                send_ws_error(
-                    downstream,
-                    StatusCode::BAD_GATEWAY,
-                    "upstream_response_invalid",
-                    "upstream JSON response is invalid",
-                )
-                .await?;
-                return Ok(HttpOutcome::Idle);
-            }
-        };
-        if let Some(metadata) = metadata {
-            send_json_value(downstream, &metadata).await?;
-        }
-        for event in events {
-            downstream.send(WsMessage::Text(event.payload)).await?;
-        }
-        return Ok(HttpOutcome::Idle);
-    }
-    ctx.metrics.errors_total.inc();
-    send_ws_error(
-        downstream,
-        StatusCode::BAD_GATEWAY,
-        "upstream_response_invalid",
-        "unsupported upstream response content-type",
-    )
-    .await?;
-    Ok(HttpOutcome::Idle)
-}
-
-async fn drive_sse_stream<D: WsPeer>(
-    downstream: &mut D,
-    upstream: reqwest::Response,
-    mut converter: HttpResponseConverter,
-    ctx: HttpStreamContext<'_>,
-) -> Result<HttpOutcome, WsConnectionError> {
-    let idle_timeout = ctx.processor.config().server.stream_idle_timeout;
-    let mut stream = upstream.bytes_stream();
+    processor: &CreateProcessor,
+    proxy: &Arc<Proxy>,
+    request: Request,
+    route: &crate::config::RouteConfig,
+    rewrite: ResponseRewrite,
+    mut shutdown: watch::Receiver<bool>,
+    metrics: &Arc<Metrics>,
+    request_guard: LogicalRequestGuard,
+    max_body_bytes: usize,
+) -> Result<InflightExit, WsConnectionError> {
+    let idle_timeout = processor.config().server.stream_idle_timeout;
     let mut deadline = Instant::now() + idle_timeout;
+    let mut tail_deadline: Option<Instant> = None;
+    let proxy_owned = Arc::clone(proxy);
+    let route_owned = route.clone();
+    let mut source = InflightSource::Sending(Box::pin(async move {
+        proxy_owned.forward_upstream(request, &route_owned).await
+    }));
+    let mut guard = Some(request_guard);
+
     loop {
-        let timeout = sleep_until(deadline);
+        let sleep_until_deadline = tail_deadline.unwrap_or(deadline);
+        let timeout = sleep_until(sleep_until_deadline);
         tokio::pin!(timeout);
+
         tokio::select! {
             biased;
-            changed = ctx.shutdown.changed() => {
-                if changed.is_err() || *ctx.shutdown.borrow() {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    metrics.record_websocket_error("shutdown");
                     let _ = send_close(downstream, 1001, "shutdown").await;
-                    return Ok(HttpOutcome::Shutdown);
+                    return Ok(InflightExit::CloseConnection);
                 }
             }
             _ = &mut timeout => {
-                ctx.metrics.errors_total.inc();
+                if tail_deadline.is_some() {
+                    return Ok(InflightExit::ToIdle);
+                }
+                metrics.errors_total.inc();
                 let _ = send_close(downstream, 1001, "idle timeout").await;
                 return Err(WsConnectionError::Protocol(
-                    "HTTP SSE stream idle timeout".to_string(),
+                    "HTTP upstream stream idle timeout".to_string(),
                 ));
             }
             client_message = downstream.recv() => {
                 let message = match client_message {
                     Ok(Some(message)) => message,
-                    Ok(None) => return Ok(HttpOutcome::Closed),
+                    Ok(None) => return Ok(InflightExit::CloseConnection),
                     Err(error) => {
-                        ctx.metrics.errors_total.inc();
+                        metrics.errors_total.inc();
+                        if matches!(error, WsConnectionError::MessageTooLarge) {
+                            let _ = send_close(downstream, 1009, "message too big").await;
+                        }
                         return Err(error);
                     }
                 };
                 match message {
-                    WsMessage::Text(raw) => {
-                        if raw.len() > ctx.max_body_bytes {
-                            ctx.metrics.errors_total.inc();
-                            let _ = send_close(downstream, 1009, "message too big").await;
-                            return Err(WsConnectionError::Protocol(
-                                "websocket message too large".to_string(),
-                            ));
-                        }
-                        match ctx.processor.process(raw) {
-                            Err(error) => {
-                                ctx.metrics.errors_total.inc();
-                                send_json_value(downstream, &error.to_wrapped_error()).await?;
-                            }
-                            Ok(ClientData::Interrupt { response_id, .. }) => {
-                                let matching_created = converter
-                                    .created_template()
-                                    .filter(|created| {
-                                        created
-                                            .get("response")
-                                            .and_then(|response| response.get("id"))
-                                            .and_then(Value::as_str)
-                                            .is_some_and(|id| id == response_id)
-                                    })
-                                    .cloned();
-                                if let Some(created) = matching_created {
-                                    return Ok(HttpOutcome::Interrupted {
-                                        created,
-                                        response_id,
-                                        rewrite: ctx.rewrite.clone(),
-                                    });
-                                }
-                                return Ok(HttpOutcome::InterruptFailed { response_id });
-                            }
-                            Ok(ClientData::Create(_)) => {
-                                ctx.metrics.errors_total.inc();
-                                let _ = send_close(downstream, 1008, "pipelined create").await;
-                                return Err(WsConnectionError::Protocol(
-                                    "concurrent response.create on one HTTP stream".to_string(),
-                                ));
-                            }
-                        }
+                    WsMessage::Ping(payload) => {
+                        downstream.send(WsMessage::Pong(payload)).await?;
                     }
+                    WsMessage::Pong(_) => {}
+                    WsMessage::Close(_) => return Ok(InflightExit::CloseConnection),
                     WsMessage::Binary(_) => {
-                        ctx.metrics.errors_total.inc();
+                        metrics.errors_total.inc();
                         let _ = send_close(downstream, 1003, "binary unsupported").await;
                         return Err(WsConnectionError::Protocol(
                             "binary websocket message unsupported".to_string(),
                         ));
                     }
-                    WsMessage::Ping(payload) => {
-                        downstream.send(WsMessage::Pong(payload)).await?;
-                    }
-                    WsMessage::Pong(_) => {}
-                    WsMessage::Close(_) => return Ok(HttpOutcome::Closed),
-                }
-            }
-            chunk = stream.next() => {
-                match chunk {
-                    Some(Ok(chunk)) => {
-                        deadline = Instant::now() + idle_timeout;
-                        match converter.push_chunk(&chunk) {
-                            Ok(events) => {
-                                let mut terminal = false;
-                                for event in events {
-                                    if event.terminal {
-                                        terminal = true;
-                                    }
-                                    downstream.send(WsMessage::Text(event.payload)).await?;
+                    WsMessage::Text(raw) => {
+                        if raw.len() > max_body_bytes {
+                            metrics.errors_total.inc();
+                            let _ = send_close(downstream, 1009, "message too big").await;
+                            return Err(WsConnectionError::MessageTooLarge);
+                        }
+                        match processor.process(raw) {
+                            Err(error) => {
+                                metrics.errors_total.inc();
+                                send_json_value(downstream, &error.to_wrapped_error()).await?;
+                            }
+                            Ok(ClientData::Create(create)) => {
+                                let is_draining = matches!(
+                                    &source,
+                                    InflightSource::Body { mode: StreamMode::Draining { .. }, .. }
+                                );
+                                if is_draining {
+                                    // The previous request's terminal event is already delivered;
+                                    // stop draining its tail and serve the new create immediately.
+                                    return Ok(InflightExit::SwitchToCreate(create));
                                 }
-                                if terminal {
-                                    drain_sse_tail(
-                                        &mut stream,
-                                        ctx.max_body_bytes,
-                                        Duration::from_secs(2),
-                                    )
-                                    .await;
-                                    return Ok(HttpOutcome::Idle);
+                                metrics.errors_total.inc();
+                                let _ = send_close(downstream, 1008, "pipelined create").await;
+                                return Err(WsConnectionError::Protocol(
+                                    "concurrent response.create on one HTTP stream".to_string(),
+                                ));
+                            }
+                            Ok(ClientData::Interrupt { response_id, .. }) => {
+                                let matching_created = match &source {
+                                    InflightSource::Body { mode: StreamMode::Sse(conv), .. } => conv
+                                        .created_template()
+                                        .filter(|created| {
+                                            created
+                                                .get("response")
+                                                .and_then(|r| r.get("id"))
+                                                .and_then(Value::as_str)
+                                                .is_some_and(|id| id == response_id)
+                                        })
+                                        .cloned(),
+                                    _ => None,
+                                };
+                                if let Some(created) = matching_created {
+                                    // Cancel the upstream HTTP transport BEFORE acknowledging.
+                                    drop(std::mem::replace(&mut source, InflightSource::Done));
+                                    metrics.record_websocket_interrupt_transport_cancelled();
+                                    match interrupted_events(&created, &response_id, &rewrite) {
+                                        Ok([accepted, incomplete]) => {
+                                            send_json_value(downstream, &accepted).await?;
+                                            send_json_value(downstream, &incomplete).await?;
+                                        }
+                                        Err(error) => {
+                                            metrics.errors_total.inc();
+                                            tracing::warn!(%error, "failed to build interrupted events");
+                                            send_json_value(
+                                                downstream,
+                                                &interrupt_failed(&response_id),
+                                            )
+                                            .await?;
+                                        }
+                                    }
+                                    finish_guard(&mut guard, "completed");
+                                    return Ok(InflightExit::ToIdle);
+                                } else {
+                                    // Stale/unknown or template-less interrupt: fail only this interrupt,
+                                    // keep the active request and stream running.
+                                    send_json_value(downstream, &interrupt_failed(&response_id)).await?;
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            upstream_step = poll_upstream_once(&mut source) => {
+                match upstream_step {
+                    UpstreamStep::Headers(result) => {
+                        let upstream = match result {
+                            Ok(upstream) => upstream,
                             Err(_) => {
-                                ctx.metrics.errors_total.inc();
+                                metrics.errors_total.inc();
+                                send_ws_error(
+                                    downstream,
+                                    StatusCode::BAD_GATEWAY,
+                                    "upstream_error",
+                                    "upstream request failed",
+                                )
+                                .await?;
+                                finish_guard(&mut guard, "failed");
+                                return Ok(InflightExit::ToIdle);
+                            }
+                        };
+                        deadline = Instant::now() + idle_timeout;
+                        let status = upstream.status();
+                        let headers = upstream.headers().clone();
+                        let stream: ByteStream = Box::pin(upstream.bytes_stream());
+                        if !status.is_success() {
+                            source = InflightSource::Body {
+                                stream,
+                                mode: StreamMode::ErrorBody(status, headers, BytesMut::new()),
+                            };
+                            continue;
+                        }
+                        let content_type = headers
+                            .get(CONTENT_TYPE)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("")
+                            .trim()
+                            .to_ascii_lowercase();
+                        if content_type.starts_with("text/event-stream") {
+                            let converter = HttpResponseConverter::new(rewrite.clone())
+                                .with_max_frame_bytes(max_body_bytes);
+                            let metadata = HttpResponseConverter::metadata_event(&headers);
+                            if let Some(metadata) = metadata {
+                                send_json_value(downstream, &metadata).await?;
+                            }
+                            source = InflightSource::Body {
+                                stream,
+                                mode: StreamMode::Sse(converter),
+                            };
+                        } else if content_type.starts_with("application/json") {
+                            source = InflightSource::Body {
+                                stream,
+                                mode: StreamMode::Json(
+                                    BytesMut::new(),
+                                    HttpResponseConverter::metadata_event(&headers),
+                                ),
+                            };
+                        } else {
+                            metrics.errors_total.inc();
+                            send_ws_error(
+                                downstream,
+                                StatusCode::BAD_GATEWAY,
+                                "upstream_response_invalid",
+                                "unsupported upstream response content-type",
+                            )
+                            .await?;
+                            finish_guard(&mut guard, "failed");
+                            return Ok(InflightExit::ToIdle);
+                        }
+                    }
+                    UpstreamStep::Chunk(chunk) => {
+                        let is_draining = matches!(
+                            &source,
+                            InflightSource::Body { mode: StreamMode::Draining { .. }, .. }
+                        );
+                        match chunk {
+                            None => {
+                                if is_draining {
+                                    return Ok(InflightExit::ToIdle);
+                                }
+                                let mode = match std::mem::replace(&mut source, InflightSource::Done) {
+                                    InflightSource::Body { mode, .. } => mode,
+                                    _ => unreachable!(),
+                                };
+                                match mode {
+                                    StreamMode::ErrorBody(status, headers, buf) => {
+                                        metrics.errors_total.inc();
+                                        let event = http_wrapped_error(status, &headers, &buf);
+                                        send_json_value(downstream, &event).await?;
+                                        finish_guard(&mut guard, "failed");
+                                        return Ok(InflightExit::ToIdle);
+                                    }
+                                    StreamMode::Json(buf, metadata) => {
+                                        let parsed: Result<Value, _> = serde_json::from_slice(&buf);
+                                        match parsed {
+                                            Ok(value) => match HttpResponseConverter::from_json(value, rewrite.clone()) {
+                                                Ok(events) => {
+                                                    if events.iter().any(|e| e.payload.len() > max_body_bytes) {
+                                                        metrics.errors_total.inc();
+                                                        let _ = send_close(downstream, 1009, "message too big").await;
+                                                        return Err(WsConnectionError::MessageTooLarge);
+                                                    }
+                                                    let outcome = events
+                                                        .iter()
+                                                        .rev()
+                                                        .find(|e| e.terminal)
+                                                        .map(|e| logical_outcome_for_terminal(&e.value))
+                                                        .unwrap_or("completed");
+                                                    if let Some(metadata) = metadata {
+                                                        send_json_value(downstream, &metadata).await?;
+                                                    }
+                                                    for event in events {
+                                                        downstream.send(WsMessage::Text(event.payload)).await?;
+                                                    }
+                                                    finish_guard(&mut guard, outcome);
+                                                    return Ok(InflightExit::ToIdle);
+                                                }
+                                                Err(_) => {
+                                                    metrics.errors_total.inc();
+                                                    send_ws_error(
+                                                        downstream,
+                                                        StatusCode::BAD_GATEWAY,
+                                                        "upstream_response_invalid",
+                                                        "upstream JSON response is invalid",
+                                                    )
+                                                    .await?;
+                                                    finish_guard(&mut guard, "failed");
+                                                    return Ok(InflightExit::ToIdle);
+                                                }
+                                            },
+                                            Err(_) => {
+                                                metrics.errors_total.inc();
+                                                send_ws_error(
+                                                    downstream,
+                                                    StatusCode::BAD_GATEWAY,
+                                                    "upstream_response_invalid",
+                                                    "upstream response is not valid JSON",
+                                                )
+                                                .await?;
+                                                finish_guard(&mut guard, "failed");
+                                                return Ok(InflightExit::ToIdle);
+                                            }
+                                        }
+                                    }
+                                    StreamMode::Sse(converter) => match converter.finish() {
+                                        Ok(events) => {
+                                            if events.iter().any(|e| e.payload.len() > max_body_bytes) {
+                                                metrics.errors_total.inc();
+                                                let _ = send_close(downstream, 1009, "message too big").await;
+                                                return Err(WsConnectionError::MessageTooLarge);
+                                            }
+                                            let outcome = events
+                                                .iter()
+                                                .rev()
+                                                .find(|e| e.terminal)
+                                                .map(|e| logical_outcome_for_terminal(&e.value))
+                                                .unwrap_or("completed");
+                                            for event in events {
+                                                downstream.send(WsMessage::Text(event.payload)).await?;
+                                            }
+                                            finish_guard(&mut guard, outcome);
+                                            return Ok(InflightExit::ToIdle);
+                                        }
+                                        Err(_) => {
+                                            metrics.errors_total.inc();
+                                            send_ws_error(
+                                                downstream,
+                                                StatusCode::BAD_GATEWAY,
+                                                "stream_error",
+                                                "upstream SSE ended before terminal event",
+                                            )
+                                            .await?;
+                                            finish_guard(&mut guard, "failed");
+                                            return Ok(InflightExit::ToIdle);
+                                        }
+                                    },
+                                    StreamMode::Draining { .. } => return Ok(InflightExit::ToIdle),
+                                }
+                            }
+                            Some(Err(_)) => {
+                                if is_draining {
+                                    return Ok(InflightExit::ToIdle);
+                                }
+                                metrics.errors_total.inc();
                                 send_ws_error(
                                     downstream,
                                     StatusCode::BAD_GATEWAY,
                                     "stream_error",
-                                    "upstream SSE stream error",
+                                    "upstream stream read failed",
                                 )
                                 .await?;
-                                return Ok(HttpOutcome::Idle);
+                                finish_guard(&mut guard, "failed");
+                                return Ok(InflightExit::ToIdle);
+                            }
+                            Some(Ok(bytes)) => {
+                                deadline = Instant::now() + idle_timeout;
+                                if is_draining {
+                                    if let InflightSource::Body { mode: StreamMode::Draining { drained }, .. } = &mut source {
+                                        *drained = drained.saturating_add(bytes.len());
+                                        if *drained > max_body_bytes {
+                                            return Ok(InflightExit::ToIdle);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                // Handle non-draining modes; restore stream on non-terminal chunks.
+                                let (saved_stream, mode) = match std::mem::replace(&mut source, InflightSource::Done) {
+                                    InflightSource::Body { stream, mode } => (stream, mode),
+                                    _ => unreachable!(),
+                                };
+                                match mode {
+                                    StreamMode::Draining { drained } => {
+                                        let total = drained.saturating_add(bytes.len());
+                                        source = InflightSource::Body {
+                                            stream: saved_stream,
+                                            mode: StreamMode::Draining { drained: total },
+                                        };
+                                        if total > max_body_bytes {
+                                            return Ok(InflightExit::ToIdle);
+                                        }
+                                        continue;
+                                    }
+                                    StreamMode::ErrorBody(status, headers, mut buf) => {
+                                        buf.extend_from_slice(&bytes);
+                                        if buf.len() > max_body_bytes {
+                                            metrics.errors_total.inc();
+                                            let event = http_wrapped_error(status, &headers, &buf);
+                                            send_json_value(downstream, &event).await?;
+                                            finish_guard(&mut guard, "failed");
+                                            return Ok(InflightExit::ToIdle);
+                                        }
+                                        source = InflightSource::Body {
+                                            stream: saved_stream,
+                                            mode: StreamMode::ErrorBody(status, headers, buf),
+                                        };
+                                    }
+                                    StreamMode::Json(mut buf, metadata) => {
+                                        buf.extend_from_slice(&bytes);
+                                        if buf.len() > max_body_bytes {
+                                            metrics.errors_total.inc();
+                                            send_ws_error(
+                                                downstream,
+                                                StatusCode::PAYLOAD_TOO_LARGE,
+                                                "response_too_large",
+                                                "upstream response body too large",
+                                            )
+                                            .await?;
+                                            finish_guard(&mut guard, "failed");
+                                            return Ok(InflightExit::ToIdle);
+                                        }
+                                        source = InflightSource::Body {
+                                            stream: saved_stream,
+                                            mode: StreamMode::Json(buf, metadata),
+                                        };
+                                    }
+                                    StreamMode::Sse(mut converter) => {
+                                        match converter.push_chunk(&bytes) {
+                                            Ok(events) => {
+                                                let terminal_outcome = events
+                                                    .iter()
+                                                    .rev()
+                                                    .find(|e| e.terminal)
+                                                    .map(|e| logical_outcome_for_terminal(&e.value));
+                                                for event in events {
+                                                    downstream.send(WsMessage::Text(event.payload)).await?;
+                                                }
+                                                if let Some(outcome) = terminal_outcome {
+                                                    finish_guard(&mut guard, outcome);
+                                                    tail_deadline = Some(Instant::now() + Duration::from_secs(2));
+                                                    source = InflightSource::Body {
+                                                        stream: saved_stream,
+                                                        mode: StreamMode::Draining { drained: 0 },
+                                                    };
+                                                } else {
+                                                    source = InflightSource::Body {
+                                                        stream: saved_stream,
+                                                        mode: StreamMode::Sse(converter),
+                                                    };
+                                                }
+                                            }
+                                            Err(WsConnectionError::MessageTooLarge) => {
+                                                metrics.errors_total.inc();
+                                                let _ = send_close(downstream, 1009, "message too big").await;
+                                                return Err(WsConnectionError::MessageTooLarge);
+                                            }
+                                            Err(_) => {
+                                                metrics.errors_total.inc();
+                                                send_ws_error(
+                                                    downstream,
+                                                    StatusCode::BAD_GATEWAY,
+                                                    "stream_error",
+                                                    "upstream SSE stream error",
+                                                )
+                                                .await?;
+                                                finish_guard(&mut guard, "failed");
+                                                return Ok(InflightExit::ToIdle);
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
-                    Some(Err(_)) => {
-                        ctx.metrics.errors_total.inc();
-                        send_ws_error(
-                            downstream,
-                            StatusCode::BAD_GATEWAY,
-                            "stream_error",
-                            "upstream SSE stream error",
-                        )
-                        .await?;
-                        return Ok(HttpOutcome::Idle);
-                    }
-                    None => {
-                        ctx.metrics.errors_total.inc();
-                        if let Err(error) = converter.finish() {
-                            tracing::debug!(%error, "upstream SSE stream ended before terminal event");
-                        }
-                        send_ws_error(
-                            downstream,
-                            StatusCode::BAD_GATEWAY,
-                            "stream_error",
-                            "upstream SSE ended before terminal event",
-                        )
-                        .await?;
-                        return Ok(HttpOutcome::Idle);
-                    }
                 }
             }
-        }
-    }
-}
-
-/// Drains trailing SSE bytes (such as `[DONE]` and comments) without forwarding them,
-/// so HTTP/1.1 upstream connections can be returned to reqwest's keep-alive pool.
-async fn drain_sse_tail<S>(stream: &mut S, limit: usize, timeout: Duration)
-where
-    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
-{
-    let deadline = Instant::now() + timeout;
-    let mut drained = 0_usize;
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return;
-        }
-        match tokio::time::timeout(remaining, stream.next()).await {
-            Ok(Some(Ok(chunk))) => {
-                drained = drained.saturating_add(chunk.len());
-                if drained > limit {
-                    return;
-                }
-            }
-            Ok(Some(Err(_))) | Ok(None) | Err(_) => return,
         }
     }
 }

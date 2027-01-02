@@ -553,3 +553,86 @@ async fn ordinary_http_responses_is_unchanged() {
     upstream_task.abort();
     server_task.abort();
 }
+
+#[tokio::test]
+async fn native_client_oversized_message_sends_1009_to_both_sides() {
+    use futures_util::StreamExt as _;
+    // Mock upstream that completes WS handshake and records the Close code it receives
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_close = Arc::new(AtomicUsize::new(0));
+    let close_h = upstream_close.clone();
+    let upstream_task = tokio::spawn(async move {
+        let (stream, _) = upstream_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(msg) = ws.next().await {
+            if let Ok(tokio_tungstenite::tungstenite::Message::Close(Some(cf))) = msg {
+                close_h.store(usize::from(u16::from(cf.code)), Ordering::SeqCst);
+                break;
+            }
+        }
+    });
+
+    // Gateway upstream route points to mock WS upstream with supports_websockets=true, small max_body_bytes
+    let config: Config = toml::from_str(&format!(
+        r#"
+[server]
+listen = "127.0.0.1:0"
+max_body_bytes = 128
+[upstreams.magpie]
+base_url = "http://127.0.0.1:{upstream_port}"
+supports_websockets = true
+[[routes]]
+name = "codex-main"
+match = {{ path_prefix = "/v1/responses" }}
+source = "openai_responses"
+target = "openai_responses"
+upstream = "magpie"
+"#
+    ))
+    .unwrap();
+    let tracker = ConnectionTracker::new();
+    let (addr, server_task) = spawn_app(config, tracker.clone()).await;
+
+    let (mut client_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+        .await
+        .unwrap();
+    // Send a message larger than gateway max_body_bytes (128)
+    client_ws
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            "x".repeat(400).into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut client_close = 0_usize;
+    let read_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < read_deadline {
+        match tokio::time::timeout(Duration::from_millis(300), client_ws.next()).await {
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(Some(cf))))) => {
+                client_close = usize::from(u16::from(cf.code));
+                break;
+            }
+            Ok(Some(Ok(_))) => continue,
+            _ => break,
+        }
+    }
+    // Give upstream close propagation a moment
+    for _ in 0..30 {
+        if upstream_close.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let up_code = upstream_close.load(Ordering::SeqCst);
+    assert_eq!(client_close, 1009, "client should receive 1009");
+    assert_eq!(
+        up_code, 1009,
+        "upstream should receive 1009 (got {up_code})"
+    );
+
+    tracker.close_all();
+    let _ = tokio::time::timeout(Duration::from_secs(2), tracker.wait_empty()).await;
+    server_task.abort();
+    upstream_task.abort();
+}

@@ -21,7 +21,7 @@ use crate::proxy::{apply_upstream_auth, filter_request_headers, filter_response_
 use crate::route::WsHandshakePlan;
 use crate::websocket::{
     ClientData, CreateProcessor, LogicalRequestGuard, ResponseRewrite, WsClose, WsConnectionError,
-    WsMessage, WsPeer, is_terminal_event, patch_response_event,
+    WsMessage, WsPeer, is_terminal_event, logical_outcome_for_terminal, patch_response_event,
     record_websocket_connection_finished,
 };
 
@@ -336,7 +336,7 @@ async fn run_native_connection_inner<D: WsPeer, U: WsPeer>(
                             stream_deadline = Some(Instant::now() + idle_timeout);
                             if terminal {
                                 if let Some(guard) = active_request.take() {
-                                    guard.finish();
+                                    guard.finish_with(logical_outcome_for_terminal(&value));
                                 }
                                 state = NativeState::Idle;
                                 stream_deadline = None;

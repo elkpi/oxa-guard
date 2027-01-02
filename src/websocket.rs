@@ -389,9 +389,7 @@ impl WsPeer for AxumPeer {
                             },
                         )))
                         .await;
-                    return Err(WsConnectionError::Protocol(
-                        "websocket message too large".to_string(),
-                    ));
+                    return Err(WsConnectionError::MessageTooLarge);
                 }
                 Err(WsConnectionError::Transport(error.to_string()))
             }
@@ -463,6 +461,23 @@ fn is_axum_normal_reset(error: &axum::Error) -> bool {
     })
 }
 
+pub(crate) fn logical_outcome_for_terminal(value: &Value) -> &'static str {
+    match value.get("type").and_then(Value::as_str) {
+        Some("response.completed") => "completed",
+        Some("response.incomplete")
+            if value
+                .get("response")
+                .and_then(|r| r.get("incomplete_details"))
+                .and_then(|d| d.get("reason"))
+                .and_then(Value::as_str)
+                == Some("interrupted") =>
+        {
+            "completed"
+        }
+        _ => "failed",
+    }
+}
+
 pub struct LogicalRequestGuard {
     metrics: Arc<Metrics>,
     transport: &'static str,
@@ -492,8 +507,16 @@ impl LogicalRequestGuard {
         }
     }
 
-    pub fn finish(mut self) {
-        self.emit("completed");
+    pub fn finish(self) {
+        self.finish_with("completed");
+    }
+
+    pub fn finish_with(mut self, outcome: &str) {
+        let outcome = match outcome {
+            "completed" | "failed" | "ended" => outcome,
+            _ => "ended",
+        };
+        self.emit(outcome);
         self.finished = true;
     }
 

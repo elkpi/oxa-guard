@@ -94,13 +94,13 @@ ConnectionKey = upstream 名称 + 有效 rewrite_path + 原始 query
 
 - 非 2xx：读取有界 body（读取期间同样响应客户端关闭/shutdown/并发控制），`http_wrapped_error` 保留 HTTP status、结构化 `error` 与白名单头（当前为 `retry-after`）；以协议失败终态结束逻辑请求（`outcome="failed"`）。
 - SSE：每个 JSON data 帧转一条 WS Text message；**SSE 解析器累积帧字节数和每条输出 WS 消息 payload 字节数都不得超过 `server.max_body_bytes`**，超限立即取消上游并向客户端发送 Close `1009`、连接以 `MessageTooLarge` 结束（`outcome="error"`），不发送后续终态。
-  - `[DONE]` 只允许出现在终止事件后；提前 `[DONE]`、流结束无终止事件、终止后非空业务事件均报流错误（发送一次 `error` wrapped 事件并以 `outcome="failed"` 结束逻辑请求，不向客户端追加第二个终态事件）；不伪造 completed。
+  - `[DONE]` 只允许出现在终止事件后；提前 `[DONE]` 或流结束无终止事件报流错误（发送一次 `error` wrapped 事件并以 `outcome="failed"` 结束逻辑请求，不向客户端追加第二个终态事件）；不伪造 completed。单帧接口在终态后收到非空业务帧返回协议错误；流式传输中一旦某数据块已产出终止事件，同一块内的后续剩余帧不再解析或转发给客户端，统一交由尾部排空处理（保证只产生一个终态）。
 - EOF（上游流自然结束且尚未见过终止事件）：先对解析器剩余缓冲区做最后一次解析（处理末尾未带 `\n\n` 的最后一个 SSE 块）——若该块构成合法终止事件，则正常转发这些事件并结束逻辑请求（`outcome` 按终止事件类型）；否则返回 `stream_error` 并以 `failed` 结束逻辑请求。
 - 终止后尾部 drain（连接复用）：转发完终止事件后**立即结束逻辑请求计时（`outcome` 按终态类型）**，旧上游流进入有界尾部排空（上限 `server.max_body_bytes`、总等待上限 2 秒）以回收 keep-alive 连接。排空期间**不阻塞控制面**：
   - Ping 立即回 Pong，Pong 忽略；Close/EOF 立即取消剩余排空并结束连接；
   - shutdown 立即取消排空并发送 Close `1001`；
   - 收到 interrupt 立即回 `response.interrupt.failed`（本请求已有终态）；
-  - 收到新的 create 按并发请求处理（Close `1008` 并取消排空）。排空耗时绝不计入已结束逻辑请求的 `request_duration_seconds`。
+  - 收到新的 create（上一请求终态已交付客户端）：**立即结束旧尾部排空并直接处理新请求**（旧上游流被取消，不影响客户端时序）。排空耗时绝不计入已结束逻辑请求的 `request_duration_seconds`。
 - 非流式 JSON：有界读取 body（`server.max_body_bytes`），读取期间同样响应客户端关闭/shutdown/并发控制；成功响应按上游 `response.status` 生成事件（不伪造 `completed`）：
   - `"completed"` 或缺失：`response.created` → 每个真实 `response.output` item 的 `response.output_item.done`（带 `output_index` 可选）→ `response.completed`（终态，`completed`）；
   - `"failed"`：生成 `response.created`（基于模板）与 **`response.failed`**（携带原 `response` 对象，`error` 字段保留，终态，`failed`），**不发送 `response.completed`**；
