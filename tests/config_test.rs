@@ -277,6 +277,27 @@ fn logging_defaults_without_file() {
     assert_eq!(config.logging.rotation, LogRotation::Daily);
     assert_eq!(config.logging.max_file_size, None);
     assert_eq!(config.logging.max_log_files, 30);
+    assert_eq!(config.logging.session_id_prefix, None);
+}
+
+#[test]
+fn logging_session_id_prefix_parses_optional_value() {
+    let path = write_tmp(
+        "logging-session-prefix.toml",
+        &config_with_logging(r#"session_id_prefix = "node-a:""#),
+    );
+    let config = Config::load(&path).unwrap();
+    assert_eq!(config.logging.session_id_prefix.as_deref(), Some("node-a:"));
+}
+
+#[test]
+fn logging_session_id_prefix_rejects_control_characters() {
+    let path = write_tmp(
+        "logging-session-prefix-ctrl.toml",
+        &config_with_logging("session_id_prefix = \"bad\\nprefix\""),
+    );
+    let error = Config::load(&path).unwrap_err().to_string();
+    assert!(error.contains("session_id_prefix"), "{error}");
 }
 
 #[test]
