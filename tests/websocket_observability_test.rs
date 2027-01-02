@@ -13,7 +13,7 @@ use oxa_guard::config::{Config, LogRotation, LoggingConfig};
 use oxa_guard::logging;
 use oxa_guard::metrics::Metrics;
 use oxa_guard::route::{RequestMeta, RouteMatcher};
-use oxa_guard::server::{ConnectionTracker, build_router_with_tracker};
+use oxa_guard::server::{ConnectionTracker, build_router, build_router_with_tracker};
 use oxa_guard::websocket::CreateProcessor;
 use oxa_guard::websocket_native::run_native_connection;
 use serde_json::json;
@@ -323,4 +323,65 @@ fn http_metrics_semantics_are_unchanged() {
     let text = metrics.encode();
     assert!(text.contains("oxa_guard_requests_total 1"), "{text}");
     assert!(text.contains("oxa_guard_errors_total 1"), "{text}");
+}
+
+#[tokio::test]
+async fn handshake_rejections_record_handshake_error_metric() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let config: Config = toml::from_str(
+        r#"
+[server]
+listen = "127.0.0.1:0"
+
+[upstreams.magpie]
+base_url = "http://127.0.0.1:9"
+
+[[routes]]
+name = "codex-main"
+match = { path_prefix = "/v1/responses" }
+source = "openai_responses"
+target = "openai_responses"
+action = "passthrough"
+upstream = "magpie"
+"#,
+    )
+    .unwrap();
+    let app = build_router(config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    // 1) Missing Sec-WebSocket-Key -> WebSocketUpgrade extractor rejection
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            b"GET /v1/responses HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let mut buf = [0_u8; 1024];
+    let _ = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+    drop(stream);
+
+    // Give handler a moment to finish recording
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let text = reqwest::Client::new()
+        .get(format!("http://{addr}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    server_task.abort();
+
+    let handshake_line = text.lines().find(|line| {
+        line.starts_with("oxa_guard_websocket_errors_total{") && line.contains("handshake")
+    });
+    assert!(
+        handshake_line.is_some_and(|line| line.trim_end().ends_with(" 1") || !line.trim_end().ends_with(" 0")),
+        "expected non-zero handshake error counter, got {handshake_line:?} in\n{text}"
+    );
 }

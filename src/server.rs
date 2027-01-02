@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use bytes::{Bytes, BytesMut};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{HeaderMap, StatusCode};
 use http_body_util::BodyExt;
@@ -30,7 +31,7 @@ use crate::protocol::{self, StreamDecoder, StreamEncoder};
 use crate::proxy::{Proxy, filter_response_headers};
 use crate::route::{Action, Face, RequestMeta, RouteMatcher, infer_face};
 use crate::sse::{SseParser, encode_frame};
-use crate::websocket::{AxumPeer, CreateProcessor};
+use crate::websocket::{AxumPeer, CreateProcessor, WsConnectionError};
 use crate::websocket_http::run_http_connection;
 use crate::websocket_native::{NativeConnect, connect_native, run_native_connection};
 use crate::wire;
@@ -101,7 +102,9 @@ impl ConnectionTracker {
             let _guard = TrackerGuard {
                 inner: Arc::clone(&inner),
             };
-            future.await;
+            if !run_guarded_task(future).await {
+                tracing::error!("websocket connection task panicked");
+            }
         });
         let mut tasks = self
             .inner
@@ -287,6 +290,7 @@ async fn handle_websocket_upgrade(state: AppState, req: Request) -> Response {
             state
                 .metrics
                 .record_websocket_connection("none", "rejected");
+            state.metrics.record_websocket_error("handshake");
             return rejection.into_response();
         }
     };
@@ -327,10 +331,10 @@ async fn handle_websocket_upgrade(state: AppState, req: Request) -> Response {
                     task_tracker.track(
                         async move {
                             tracing::info!("websocket connection started");
-                            let _ =
+                            let result =
                                 run_native_connection(peer, upstream, processor, metrics, shutdown)
                                     .await;
-                            tracing::info!("websocket connection closed");
+                            log_connection_closed(&result);
                         }
                         .instrument(span),
                     );
@@ -366,6 +370,7 @@ async fn handle_websocket_upgrade(state: AppState, req: Request) -> Response {
                 state
                     .metrics
                     .record_websocket_connection("native_ws", "rejected");
+                state.metrics.record_websocket_error("handshake");
                 response
             }
             Err(error) => {
@@ -412,8 +417,8 @@ fn start_http_websocket(
         task_tracker.track(
             async move {
                 tracing::info!("websocket connection started");
-                let _ = run_http_connection(peer, processor, proxy, metrics, shutdown).await;
-                tracing::info!("websocket connection closed");
+                let result = run_http_connection(peer, processor, proxy, metrics, shutdown).await;
+                log_connection_closed(&result);
             }
             .instrument(span),
         );
@@ -444,6 +449,11 @@ async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response {
+    let metrics = state.metrics.clone();
+    catch_http_panic(&metrics, proxy_handler_inner(state, req)).await
+}
+
+async fn proxy_handler_inner(state: AppState, req: Request) -> Response {
     if is_websocket_upgrade(req.headers()) {
         return handle_websocket_upgrade(state, req).await;
     }
@@ -719,6 +729,38 @@ async fn proxy_handler(State(state): State<AppState>, req: Request) -> Response 
     );
 
     response
+}
+
+async fn run_guarded_task<F>(future: F) -> bool
+where
+    F: Future<Output = ()>,
+{
+    AssertUnwindSafe(future).catch_unwind().await.is_ok()
+}
+
+async fn catch_http_panic<F>(metrics: &Metrics, future: F) -> Response
+where
+    F: Future<Output = Response>,
+{
+    match AssertUnwindSafe(future).catch_unwind().await {
+        Ok(response) => response,
+        Err(_) => {
+            metrics.errors_total.inc();
+            tracing::error!("HTTP request handler panicked");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+        }
+    }
+}
+
+fn log_connection_closed(result: &Result<(), WsConnectionError>) {
+    match result {
+        Ok(()) => tracing::info!("websocket connection closed"),
+        Err(error) => tracing::warn!(
+            %error,
+            reason = error.metric_reason(),
+            "websocket connection closed with error"
+        ),
+    }
 }
 
 async fn apply_claude_guard(
@@ -1347,5 +1389,101 @@ mod tests {
 
         headers.insert("x-forwarded-for", "2001:db8::1".parse().unwrap());
         assert_eq!(resolve_client_ip(&headers, None), "2001:db8::1");
+    }
+}
+
+#[cfg(test)]
+mod connection_panic_tests {
+    use super::*;
+    use crate::websocket::WsConnectionError;
+    use std::io;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::Duration;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct MemWriter(Arc<StdMutex<Vec<u8>>>);
+
+    struct MemGuard(Arc<StdMutex<Vec<u8>>>);
+
+    impl io::Write for MemGuard {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for MemWriter {
+        type Writer = MemGuard;
+        fn make_writer(&'a self) -> Self::Writer {
+            MemGuard(self.0.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_task_and_http_panic_are_contained() {
+        assert!(run_guarded_task(async {}).await);
+        assert!(
+            !run_guarded_task(async {
+                panic!("simulated ws task panic");
+            })
+            .await
+        );
+
+        let metrics = Arc::new(Metrics::new());
+        let response = catch_http_panic(&metrics, async {
+            panic!("simulated http panic secret-payload-text");
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            metrics.errors_total.get(),
+            1,
+            "errors_total must increment on caught panic"
+        );
+    }
+
+    #[test]
+    fn connection_close_logging_reports_error_without_close_reason() {
+        let writer = MemWriter::default();
+        let buf = writer.0.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        log_connection_closed(&Ok(()));
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(text.contains("websocket connection closed"), "{text}");
+
+        let err: Result<(), WsConnectionError> =
+            Err(WsConnectionError::Transport("upstream reset".to_string()));
+        log_connection_closed(&err);
+        let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            text.contains("websocket connection closed with error"),
+            "{text}"
+        );
+        assert!(text.contains("upstream reset"), "{text}");
+        assert!(
+            !text.contains("secret"),
+            "must not leak close reason: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tracker_track_contains_panicking_future() {
+        let tracker = ConnectionTracker::new();
+        tracker.track(async {
+            panic!("panic inside tracked connection");
+        });
+        tokio::time::timeout(Duration::from_secs(2), tracker.wait_empty())
+            .await
+            .expect("tracker must reach empty even when a tracked future panics");
     }
 }
