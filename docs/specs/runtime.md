@@ -18,7 +18,7 @@ oxa-guard/
 │   ├── pipeline.rs                # 请求/响应生命周期编排
 │   ├── wire.rs                    # serde_json Value patch 工具
 │   ├── sse.rs                     # 异步 SSE frame 拆分 + oxa Frame 编码
-│   ├── models.rs                  # /v1/models 透传
+│   ├── models.rs                  # Codex 模型目录注入（普通 /v1/models 透传在 proxy/server）
 │   ├── metrics.rs                 # Prometheus 指标
 │   └── guards/
 │       ├── mod.rs                 # Guard trait / RoutePlan
@@ -61,7 +61,7 @@ oxa-guard/
 
 ## 3. 构建约束
 
-- `panic = "unwind"`，每个请求包一层 `catch_unwind`；
+- `panic = "unwind"`，HTTP 请求处理入口（`proxy_handler`）与所有经 `ConnectionTracker` 跟踪的 WebSocket 连接任务外层统一包 `catch_unwind`；panic 时分别返回 HTTP 500 或结束连接任务，递增 `errors_total` 并释放 `active` 连接计数，日志只记录固定的 panic 事件文本、不打印 panic payload（避免携带请求数据）；
 - release：`lto = true`、`codegen-units = 1`、`strip = true`；
 - 静态构建：`rustup target add <target>` + `musl-tools`（原生架构，`scripts/build-static.sh`），或 `cargo-zigbuild`（交叉）；`ring` 含 C/汇编代码，需要对应 target 的 C 编译器；
 - TLS 只用 rustls，不引入 `native-tls` / `openssl`；

@@ -14,7 +14,7 @@
 - `tests/fixtures/claude_safeguards/`：脱敏的请求、非流式响应、流式 SSE。
 - `tests/fixtures/dsh_review/`：chat / responses / messages 三种 review 请求。
 - `tests/fixtures/codex_review/`：Responses review 请求与响应。
-- `tests/fixtures/codex_websocket/`：WebSocket 握手、`response.create`/`interrupt`、SSE/JSON/error 事件与分片样例。
+- WebSocket 与模型目录测试使用测试内联构造的脱敏样例，公共 mock、`ScriptedPeer`、握手服务器与 `recv_timeout`/`text_json`/`close_code` 辅助函数统一放在 `tests/common/mod.rs`。
 - 用 `insta` 快照断言 output frame 序列。
 
 ## 3. 集成测试
@@ -30,6 +30,7 @@
 - `tests/client_ip_log_test.rs`：请求日志携带 `client_ip`（`X-Forwarded-For` 首值 / `X-Real-IP` / 对端 socket IP / `-` 回退，非法代理头忽略，请求内 warning 继承 span）。
 - `tests/upstream_auth_test.rs`：upstream 配置 `api_key` 或认证 `headers` 时替换客户端认证头且不透传客户端 AK，未配置时透传，非认证自定义头不影响客户端认证；配置校验错误与日志均不泄露密钥值。
 - `tests/websocket_*_test.rs`：WS 静态规划、消息解析/guard/响应 model patch、原生握手与 NativeWs 状态机、HttpSse warmup/full retry/中断/SSE/JSON/error 转换、真实 socket 集成（101 metadata、426 降级、分片 1009、背压、shutdown、普通 HTTP 回归）与观测/隐私；使用 `ScriptedPeer` 做确定性背压与状态机测试。
+- `tests/codex_catalog_test.rs`：Codex 模型目录注入（默认开启、官方 `auto_review` 策略内嵌与自定义覆盖、幂等不重复、非 Codex 纯透传、关闭开关、上游非 2xx 透传、缺少 `models` 数组 502、自定义上游路径 `rewrite_path`、路径尾斜杠与 `/models` 识别、注入指标）。
 
 ## 4. 真实 agent 验证
 

@@ -42,7 +42,7 @@
 **Wire 表示**（永远可用）：
 
 - 原始 HTTP method / path / query / headers / body bytes。
-- 用于无 guard 的透传、未知路径、`/v1/models`、错误响应透传。
+- 用于无 guard 的透传、未知路径、非 Codex 目录请求的 `/v1/models`、错误响应透传。
 - SSE 用 `oxa-sse::Frame` 表示帧，网关只在需要时解析 `data`。
 
 **IR 表示**（需要语义时）：
@@ -63,7 +63,7 @@
    - `/v1/chat/completions` → `openai_chat_completions`
    - `/v1/models`、`/v1/models/{id}` → `models`
    - 其他 → `unknown`
-3. 对 LLM 路径，读取 body（上限 `max_body_bytes`，默认 32 MiB）；对 models/unknown 路径，默认流式透传，不读入内存。
+3. 对 LLM 路径，读取 body（上限 `max_body_bytes`，默认 32 MiB）；对 models/unknown 路径，默认流式透传、不读入内存（例外：开启 `codex_catalog_inject` 时的 Codex 目录 GET 请求走上游目录拉取并在内存中注入 reviewer 模型，响应 body 有界读入内存处理）。
 4. 按 `priority` 顺序匹配 route。
    - 只有 path/header 条件的 route 无需解析 body。
    - 含 `model`、`system_prefix`、`json_field` 条件的 route 需要解析 body；解析失败则不匹配。
@@ -122,7 +122,7 @@
 ## 7. 透明代理原则
 
 - 认证默认透传：`Authorization`、`x-api-key`、`anthropic-beta`、`OpenAI-*`、query 默认原样转发；仅当 upstream 配置了 `api_key` 或认证 `headers` 时替换为该网关侧认证（不透传客户端 AK）。
-- 不改无关 body 字段；只改 `model` / `reasoning` / `safeguards` / 注入 `safeguard_results`。
+- 不改无关 body 字段；只改 `model` / `reasoning` / `safeguards` / 注入 `safeguard_results`（例外：模型目录响应按 `models.md` 注入 `codex_catalog_model` 目录条目，不改动上游已有模型条目）。
 - 不缓冲整个流：Claude Code 只扣最后一个 `message_delta`；dsh / Codex 不扣。
 - 下游错误原样返回；不伪造成功。
 - 未知端点、未知字段默认透传。

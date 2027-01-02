@@ -36,7 +36,7 @@
 6. **隐私预算**：24k / 2k / 500 字符默认是否接受；分类器看到 transcript 的合规边界。
 7. **Gemini**：dsh 若使用 Gemini provider，v1 只透传、不识别 review；是否需要在 v1 覆盖。
 8. **部署形态**：单机 loopback vs 局域网；TLS 终止位置；systemd/launchd 还是容器。
-9. **Codex Reviewer 模型目录**：无模型目录时 Codex 0.180.0 回退主模型并保留 guardian metadata；当前 WS/HTTP 仅按 `codex-auto-review` 模型路由。是否基于受控 metadata 扩展识别，待独立评审。
+9. **Codex Reviewer 模型目录**：默认已通过 `codex_catalog_inject` 在网关侧内存注入 `codex_catalog_model` 解决（需 Codex 配置 `model_catalog_url` 指向网关 `/v1/models`，见 [models.md](models.md)）。可选后续方向：对不配置 `model_catalog_url` 的场景是否基于受控 metadata（`x-openai-subagent = guardian`）扩展识别，待独立评审。
 
 ## 5. 验收清单
 

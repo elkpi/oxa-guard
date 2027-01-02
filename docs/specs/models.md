@@ -12,9 +12,11 @@
 ```toml
 codex_catalog_inject = true            # 可选，默认 true
 codex_catalog_model = "codex-auto-review"  # 可选，默认 "codex-auto-review"
+# codex_catalog_policy_template = "..."    # 可选，覆盖内嵌官方 reviewer policy_template
+# codex_catalog_node_repl_policy = "..."   # 可选，覆盖内嵌官方 reviewer node_repl_policy
 ```
 
-- `codex_catalog_model` 配置后不能为空字符串（或纯空白），否则配置校验失败。
+- `codex_catalog_model` 不能为空字符串（或纯空白）；`codex_catalog_policy_template` 与 `codex_catalog_node_repl_policy` 若配置也不能为空白（仅在 `codex_catalog_inject = true` 时强制校验）。
 - 两项配置保存在网关内存与每次请求的处理过程中，**不写本地模型目录文件，也不需要独立模型目录服务**。
 
 ### 2.2 触发条件
@@ -23,7 +25,7 @@ codex_catalog_model = "codex-auto-review"  # 可选，默认 "codex-auto-review"
 
 1. 请求方法为 `GET`，`server` 路由表已匹配到 route（通常复用 `path_prefix = "/v1/models"` 的 passthrough 路由，无需额外配置）；
 2. `codex_catalog_inject = true`；
-3. 请求 path 为 `/v1/models` 或以 `/v1/models` 结尾（如 `/codex/v1/models`）；
+3. 请求 path 去掉末尾 `/` 后为 `/models` 或以 `/models` 结尾（如 `/models`、`/v1/models`、`/codex/v1/models`；不要求一定叫 `/v1/models`）；
 4. 具备 Codex 目录请求特征（满足其一）：query 含 `client_version` 参数，或 `originator` header 以 `codex` 开头（大小写不敏感）。
 
 ### 2.3 上游请求与内存注入
@@ -34,7 +36,8 @@ codex_catalog_model = "codex-auto-review"  # 可选，默认 "codex-auto-review"
 - 上游返回 2xx：
   - 有界读取 body（上限 `server.max_body_bytes`），解析为 JSON；
   - 若 `models` 数组中已存在 `slug == codex_catalog_model` 的条目，保留上游原条目、不重复注入；
-  - 否则在 `models` 末尾注入一条模型描述（上游响应不是 JSON 对象时返回 `502`，不伪造目录）；
+  - 上游响应必须是 JSON 对象且包含数组类型的 `models` 字段；若不是对象、缺少 `models` 或 `models` 不是数组，返回 `502`（`upstream model catalog invalid`），**绝不返回只剩注入条目的伪目录**；
+  - 否则在 `models` 末尾注入一条模型描述；
   - 序列化后返回 `200`，`Content-Type: application/json`；因 body 已被修改，移除上游 `etag`、`content-encoding`、`content-length`、`transfer-encoding` 等头。
 - 注入条目默认字段（以 `codex-auto-review` 为例）：
   - `slug` / `display_name`：`codex_catalog_model` 配置值；
@@ -44,7 +47,9 @@ codex_catalog_model = "codex-auto-review"  # 可选，默认 "codex-auto-review"
   - `supported_reasoning_levels`：包含 `low` 档位说明；
   - `shell_type`：优先取上游目录首个模型的 `shell_type`，缺失时为 `"shell_command"`；
   - `priority`：`43`；`support_verbosity`：`false`；`truncation_policy`：`{"mode": "tokens", "limit": 10000}`；`experimental_supported_tools`：`[]`；
-  - `base_instructions` 与 `model_messages.instructions_template`：取上游目录首个非空指令模板（优先 `model_messages.instructions_template`，其次 `base_instructions`），均缺失时使用默认非空指令字符串。Codex `ModelsResponse` 的自定义反序列化要求每个模型必须带其中之一，缺失会导致整张目录解码失败。
+  - `base_instructions` 与 `model_messages.instructions_template`：取上游目录首个非空指令模板（优先 `model_messages.instructions_template`，其次 `base_instructions`），均缺失时使用默认非空指令字符串。Codex `ModelsResponse` 的自定义反序列化要求每个模型必须带其中之一，缺失会导致整张目录解码失败；
+  - `model_messages.auto_review`：默认使用**内嵌的官方 `codex-auto-review` 策略消息**（取自 Codex `rust-v0.180.0` 官方 `models.json` 中 `codex-auto-review` 条目的 `model_messages.auto_review` 非空字段：`policy_template`、`policy`、`node_repl_policy`，编译进二进制，不读外部文件）。Codex 若缺 `auto_review` 会回退到内置策略模板，两者在“被拒后再次批准”和 `node_repl` 规则上存在差异，因此必须显式携带；
+  - 可通过 `codex_catalog_policy_template` / `codex_catalog_node_repl_policy` 分别覆盖 `policy_template` / `node_repl_policy`（用于 Codex 升级后官方模板变更时由用户指定新模板）；`rejection_instructions`、`timeout_instructions` 官方为 null，不注入，由 Codex 使用内置回退。
 
 ### 2.4 与 Codex 客户端配合
 
@@ -53,6 +58,8 @@ codex_catalog_model = "codex-auto-review"  # 可选，默认 "codex-auto-review"
 - Codex 会请求 `GET {model_catalog_url}?client_version=<version>`，要求响应为 `{"models": [...]}`（不是 OpenAI `{"data": [...]}`）。网关注入 `codex-auto-review` 后，Codex 的 reviewer 请求 `model = codex-auto-review`，从而命中 `codex-review` 路由与 `codex_review` guard。
 - 客户端 Codex 自身的目录缓存（内存与 `models_cache.json`）由 Codex 管理；oxa-guard 不缓存、不落盘模型目录。
 
-## 3. 其他模型目录路由
+## 3. 上游路径、兼容性与观测
 
-- 若上游本身已是 Codex 原生目录格式且无需注入，可保持 `action = "passthrough"` 并配置 `codex_catalog_inject = false`，或使用普通 `rewrite_path` 转发。
+- **上游目录拉取路径**：默认拉取上游 `/v1/codex/models`（Codex 原生 `{"models": [...]}` 格式）。若该 route 设置了 `rewrite_path`，则使用 `rewrite_path` 作为上游拉取路径（`rewrite_path` 在注入分支里指向“上游目录端点”）。
+- **非 magpie 上游迁移注意**：旧版本对 `/v1/models` 是纯透传；`codex_catalog_inject` 默认开启后，Codex 目录请求会改向上游 `/v1/codex/models`（或 route `rewrite_path`）拉取。如果上游不支持 `/v1/codex/models` 且没有 `rewrite_path`，该路由对 Codex 目录请求会返回上游 404/错误状态（原样透传，不伪造）；此时可将 route `rewrite_path` 配成上游实际的 Codex 目录端点，或设 `codex_catalog_inject = false` 恢复纯透传。
+- **观测**：注入分支复用 `request` span 输出一条 `info` 日志（含注入的 slug 与目录模型数，不记录请求/响应体），并递增指标 `oxa_guard_codex_catalog_injections_total`。

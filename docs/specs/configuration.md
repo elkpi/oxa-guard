@@ -6,6 +6,9 @@
 # 可选：Codex 模型目录内存注入（默认开启），使 Codex reviewer 默认使用 codex-auto-review 并命中 codex-review 路由
 # codex_catalog_inject = true
 # codex_catalog_model = "codex-auto-review"
+# 可选：分别覆盖内嵌官方（Codex 0.180.0）reviewer 的 policy_template / node_repl_policy，默认使用内嵌值，不写外部文件
+# codex_catalog_policy_template = "..."
+# codex_catalog_node_repl_policy = "..."
 
 [server]
 listen = "127.0.0.1:3426"
@@ -136,7 +139,9 @@ upstream = "magpie"
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | `codex_catalog_inject` | `true` | 对 Codex 模型目录请求（`GET` 且路径为 `/v1/models` 或以 `/v1/models` 结尾，且带 `client_version` query 或 `codex*` `originator` 头）在内存中注入 reviewer 模型。非 Codex 的 `/v1/models` 请求保持纯透传。设为 `false` 可整体关闭 |
-| `codex_catalog_model` | `"codex-auto-review"` | 注入的 reviewer 模型 slug；注入条目使用 `visibility = "hide"`、`supported_in_api = true`、`default_reasoning_level = "low"` 等默认字段。不能为空字符串；上游目录已存在该 `slug` 时不重复注入。上游默认从 `/v1/codex/models` 拉取（若 route 设置了 `rewrite_path` 则使用 `rewrite_path`），原 query 与认证透传，不写本地文件 |
+| `codex_catalog_model` | `"codex-auto-review"` | 注入的 reviewer 模型 slug；注入条目使用 `visibility = "hide"`、`supported_in_api = true`、`default_reasoning_level = "low"` 与内嵌官方 `model_messages.auto_review` 策略消息等字段。不能为空字符串；上游目录已存在该 `slug` 时不重复注入。上游默认从 `/v1/codex/models` 拉取（若 route 设置了 `rewrite_path` 则使用 `rewrite_path`），原 query 与认证透传，不写本地文件 |
+| `codex_catalog_policy_template` | 内嵌官方值 | 可选；覆盖注入条目 `model_messages.auto_review.policy_template`（用于 Codex 升级后官方策略模板变更时指定新版本），配置后不能为空/纯空白 |
+| `codex_catalog_node_repl_policy` | 内嵌官方值 | 可选；覆盖注入条目 `model_messages.auto_review.node_repl_policy`，配置后不能为空/纯空白 |
 
 ### `[server]`
 
@@ -215,7 +220,7 @@ upstream = "magpie"
 - `logging.session_id_prefix` 包含换行符等控制字符；
 - `upstreams.<name>.api_key` 为空字符串或不是合法 HTTP header 值；
 - `upstreams.<name>.headers` 包含非法 header 名或非法 header 值；
-- `codex_catalog_inject = true` 时 `codex_catalog_model` 为空字符串或纯空白。
+- `codex_catalog_inject = true` 时 `codex_catalog_model` 为空字符串或纯空白，或配置了空白的 `codex_catalog_policy_template` / `codex_catalog_node_repl_policy`。
 
 **未知字段处理**：所有配置表（含 `routes` / `routes.match` / `upstreams.*` / `classifiers.*` 等嵌套表）遇到不认识的字段不再拒绝启动，而是忽略该字段，并在日志初始化完成后逐条输出 `WARN` 日志（消息 `unknown config field ignored`，字段 `field` 为完整路径，如 `logging.unknown_log`、`routes[0].match.unknown_match`、`upstreams.magpie.foo`），便于排查配置拼写错误。已知字段的类型错误或非法取值仍按上表拒绝启动；若 `logging.level` 过滤级别高于 `warn`（如 `error`），按日志过滤规则不输出该 warning。
 

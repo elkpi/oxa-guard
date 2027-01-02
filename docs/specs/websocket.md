@@ -74,9 +74,11 @@ ConnectionKey = upstream 名称 + 有效 rewrite_path + 原始 query
 - 客户端 Text 消息按 `WsMessage` 处理，Binary 以 `1003` 关闭；Ping/Pong 只转发，不改变业务状态。
 - 活动流使用 `server.stream_idle_timeout`；只有上游数据消息重置计时，Ping/Pong 不重置。
 - 上游终止事件到达并转发后回到 `Idle`。
-- 上游 Close 原样传播给下游，不降级、不新建 HTTP 请求、不重放。
-- 消息大小受 `server.max_body_bytes` 限制，超限 Close `1009`；物理分片由 WebSocket 库重组后交给状态机。
+- 上游发来正常 Close 帧：原样传播给下游并正常结束连接（记 `outcome="ok"`，日志不打印 Close reason）。上游未发 Close 帧直接断开 TCP（无 Close 的 EOF）：视为 transport error，向下游发 Close `1011`，连接记 `outcome="error"`、`errors_total{reason="transport"}` +1，不重放。
+- 消息大小超限时（含底层 tungstenite `Capacity` 超限）向两侧发送 Close `1009` 并关闭，记 `outcome="error"`。
+- 消息大小受 `server.max_body_bytes` 限制（客户端侧与上游侧一致），超限 Close `1009`；物理分片由 WebSocket 库重组后交给状态机。
 - 上游 `101` 后进入 NativeWs；之后再发生错误只传播/关闭，不切换 HttpSse。
+- 上游原生 WS TCP 连接关闭 Nagle（`TCP_NODELAY`），与下游 axum 默认一致，避免流式小消息延迟。
 
 ## 5. HttpSse 降级与连接状态机
 
@@ -86,7 +88,7 @@ ConnectionKey = upstream 名称 + 有效 rewrite_path + 原始 query
 
 1. **本地 warmup**：`generate = false` 的 create 不发送 HTTP，直接返回本地 `response.created` 与空 `output` 的 `response.completed`；model 使用客户端原始 model（有 guard 时取 `original_model`），记录 `warmup_emulated`。
 2. **全量重试**：带非空 `previous_response_id` 时返回 `previous_response_not_found` wrapped error，不调用上游 HTTP；由 Codex 按 M0 行为去掉 previous ID 后重发完整输入。
-3. **完整请求**：移除 `type`，拒绝残留的 `generate` / `previous_response_id`；保留 `store`、`input`、`tools`、`instructions`、`client_metadata` 等字段；构造 HTTP POST，保留 path/query、认证上下文与其他 headers；移除 WS 专用头与 `OpenAI-Beta` 中的 `responses_websockets` token，保留其他 beta token；`stream = true` 时设置 `Accept: text/event-stream`。
+3. **完整请求**：移除 envelope 专用字段 `type`、`generate`、`previous_response_id`（包括 `generate: true` 和空字符串 `previous_response_id`，避免上游 HTTP Responses 拒绝 WS 专有字段）；保留 `store`、`input`、`tools`、`instructions`、`client_metadata` 等字段；构造 HTTP POST，保留 path/query、认证上下文与其他 headers；移除 WS 专用头与 `OpenAI-Beta` 中的 `responses_websockets` token，保留其他 beta token；`stream = true` 时设置 `Accept: text/event-stream`。
 4. 请求体超过 `server.max_body_bytes` 返回 `413` 语义 wrapped error。
 
 ### 5.2 HTTP 响应转换
@@ -107,7 +109,7 @@ ConnectionKey = upstream 名称 + 有效 rewrite_path + 原始 query
   2. 发送 `response.interrupt.accepted`；
   3. 以当前 `response.created` 的 response 为模板，发送 `response.incomplete`（`status = "incomplete"`、`incomplete_details.reason = "interrupted"`），并应用响应 model patch；
   4. 回到 Idle。
-- 若已收到终止事件导致竞态，不追加第二个终止；若 Idle 无活动请求或模板不存在，返回 `response.interrupt.failed`，不伪造 accepted。
+- 若已收到终止事件导致竞态，不追加第二个终止。Idle 无活动请求时返回 `response.interrupt.failed`（不伪造 accepted）。流处理中若模板不存在（`response.created` 未到达）或客户端 interrupt 的 `response_id` 与当前 created 模板的 `response.id` 不一致，则取消当前 HTTP 传输、返回 `response.interrupt.failed` 并回到 Idle（不发送 accepted/incomplete）。
 - 中断确认只代表网关取消 HTTP 传输，不声明上游已停止服务端计算。
 
 ## 6. M0 定形与已知限制
@@ -116,7 +118,7 @@ ConnectionKey = upstream 名称 + 有效 rewrite_path + 原始 query
 
 - 路径 `/v1/responses`；握手 `OpenAI-Beta: responses_websockets=2026-02-06`；协议为 Text 消息、JSON `response.create`。
 - 预热使用 `generate = false`，guardian 预热位于独立连接并带 `client_metadata.x-openai-subagent = "guardian"`；本地空输出预热响应可被 Codex 接受。
-- Reviewer 模型依赖模型目录：目录含 `codex-auto-review` 时为 `codex-auto-review`，否则回退主模型且仍带 guardian metadata；当前 `codex_review` 仍按 `model` 路由（模型目录广告或 override 场景），无目录回退需另行评审，不静默扩展为 body 语义路由。
+- Reviewer 模型依赖模型目录：目录含 `codex-auto-review` 时为 `codex-auto-review`，否则回退主模型且仍带 guardian metadata；`codex_review` 按 `model` 路由：默认由网关 `codex_catalog_inject` 在模型目录中注入 `codex_catalog_model`（默认 `codex-auto-review`），需 Codex 配置 `model_catalog_url` 指向网关（见 [models.md](models.md)）。仅在 Codex 未拉取到该目录时才回退主模型，此时不命中 `codex_review` 路由；不静默扩展为 body 语义路由。
 - `response.interrupt` 需要 Codex `interrupt_on_cancel` 功能（0.180.0 默认关闭）；网关同时容忍取消时只 Close 不发 interrupt 的客户端。
 - `previous_response_not_found` 在重试预算充足时由 Codex 发起新的 WS 连接并发送完整 input；在 `stream_max_retries = 0` 时可能改走 HTTP POST 做完整重试；网关自身绝不把增量请求直接发往 HTTP 上游。
 - 下游 `426` 触发 Codex 整体回退 HTTP；`404/405/501` 与 `401` 在重试预算耗尽后也可能被 Codex 自行回退 HTTP。网关内部只在原生握手阶段对明确不支持状态做 HttpSse 降级。
@@ -135,28 +137,28 @@ ConnectionKey = upstream 名称 + 有效 rewrite_path + 原始 query
 
 ### 8.1 指标
 
-固定有界标签指标：
+固定有界标签指标（`transport` 取值限定 `native_ws` / `http_sse` / `none`，未知值收敛为 `none`；`outcome` 限定 `ok` / `error` / `rejected`，未知值收敛为 `error`；`reason` 限定 `protocol` / `transport` / `shutdown` / `handshake`，未知值收敛为 `transport`；`route`/`guard` 只取配置中的名称）：
 
-- `oxa_guard_websocket_connections_total{transport,outcome}`（transport: `native_ws` / `http_sse` / `none`；outcome: `ok` / `error` / `rejected`）
+- `oxa_guard_websocket_connections_total{transport,outcome}`（transport: `native_ws` / `http_sse` / `none`；outcome: `ok` / `error` / `rejected`；优雅 shutdown 关闭记 `outcome="ok"`）
 - `oxa_guard_websocket_active_connections{transport}`（RAII guard，Drop 递减）
 - `oxa_guard_websocket_fallback_total{reason}`（`unsupported_status` / `disabled`）
 - `oxa_guard_websocket_full_retry_total`
 - `oxa_guard_websocket_warmup_emulated_total`
 - `oxa_guard_websocket_interrupt_transport_cancelled_total`
-- `oxa_guard_websocket_errors_total{reason}`（`protocol` / `transport` / `shutdown` / `handshake`）
-- `oxa_guard_websocket_request_duration_seconds{transport,route,guard}` histogram
+- `oxa_guard_websocket_errors_total{reason}`（`protocol` / `transport` / `shutdown` / `handshake`；`shutdown` 在收到优雅关闭信号关闭 WS 时递增；`handshake` 在路由规划失败、`WebSocketUpgrade` 提取失败、上游握手被拒绝或连接失败时递增）
+- `oxa_guard_websocket_request_duration_seconds{transport,route,guard}` histogram：使用 RAII guard 保证每个进入处理的逻辑 `response.create`（含转发失败、超时、对端关闭、并发拒绝之外的请求）在结束时都记录耗时，不丢失失败/异常结束样本。
 
 不使用 model、session id、thread id、response id 或 header 值作为标签。现有 HTTP 指标 `oxa_guard_requests_total` / `oxa_guard_errors_total` 语义保持不变。
 
 ### 8.2 日志
 
 - 连接级 span `websocket_connection`：本地 connection id、`session_id`、`client_ip`、`path`（不含 query）、`upstream`、`transport`。
-- 逻辑请求 span `websocket_request`：`transport`、`route`、`guard`；记录 started/completed 与耗时。
+- 逻辑请求 span `websocket_request`：`transport`、`route`、`guard`；进入时记录 `websocket request started`，结束时**必定**记录 `websocket request completed`（携带 `duration_ms` 和 `outcome` 字段：`completed` 表示收到终态或本地正常完成，`ended` 表示未达终态即因上游错误、超时、客户端关闭或连接断开结束），由 RAII guard 兜底保证不遗留只有 started 的请求日志。
+- 连接结束日志：正常关闭输出 `info` 级 `websocket connection closed`（不附带 Close reason）；异常结束（`run_*_connection` 返回 `Err`）输出 `warn` 级 `websocket connection closed with error`，携带脱敏后的错误描述（不含 payload、认证头、query 或 Close reason）。
 - 不记录 body/payload、事件内容、response id、`previous_response_id`、query、密钥、认证头；不记录 model 名。
-- Close 只记录 code 类型/日志字段，不记录 reason。
 - WS `session_id` 复用既有提取顺序（含 `session-id` header），不改变 HTTP session 提取；`logging.session_id_prefix` 对 WS 日志同样生效。
 - 依赖 `tungstenite` / `tokio_tungstenite` 的 trace 日志在 `logging::init` 中被限制到 `warn`，避免其打印完整握手请求（含 Authorization）。
-- 上游 URL、认证值不写入日志或错误消息；`ConnectionKey` Debug 隐藏 query，`WsHandshakePlan` Debug 不输出上游认证字段。
+- 上游 URL、认证值不写入日志或错误消息；`ConnectionKey` Debug 隐藏 query，`WsHandshakePlan` Debug 不输出上游认证字段。空 query（`/v1/responses?`）在握手规划与消息匹配时统一归一化为无 query，避免误报 `route_mismatch`；上游 `base_url` 自带 query 在请求未带 query 时保留（与 HTTP `Proxy` 行为一致）。
 
 ## 9. 配置
 
