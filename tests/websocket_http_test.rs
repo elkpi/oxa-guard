@@ -1177,8 +1177,8 @@ fn converter_error_paths_and_json_validation() {
     assert!(generic.get("headers").is_none());
 }
 
-#[test]
-fn prepare_http_rejects_generate_true_and_empty_previous() {
+#[tokio::test]
+async fn prepare_http_strips_generate_and_empty_previous() {
     let processor = processor(32 * 1024 * 1024);
     let create = unwrap_create(create_data(
         &processor,
@@ -1189,8 +1189,14 @@ fn prepare_http_rejects_generate_true_and_empty_previous() {
             "input": []
         }),
     ));
-    let error = prepare_http_action(&processor, &create).unwrap_err();
-    assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    let HttpCreateAction::Forward { request } = prepare_http_action(&processor, &create).unwrap()
+    else {
+        panic!("expected forward for generate=true");
+    };
+    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(value.get("generate").is_none());
+    assert!(value.get("type").is_none());
 
     let create = unwrap_create(create_data(
         &processor,
@@ -1201,8 +1207,14 @@ fn prepare_http_rejects_generate_true_and_empty_previous() {
             "input": []
         }),
     ));
-    let error = prepare_http_action(&processor, &create).unwrap_err();
-    assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    let HttpCreateAction::Forward { request } = prepare_http_action(&processor, &create).unwrap()
+    else {
+        panic!("expected forward for empty previous_response_id");
+    };
+    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(value.get("previous_response_id").is_none());
+    assert!(value.get("type").is_none());
 }
 
 #[tokio::test]
@@ -1485,4 +1497,227 @@ async fn http_sse_streaming_control_frames() {
     ));
     drop(tx);
     mock_task.abort();
+}
+
+#[tokio::test]
+async fn http_content_type_case_insensitive_and_interrupt_mismatch() {
+    // Case-insensitive JSON content-type
+    let json_body = serde_json::to_vec(&json!({
+        "id": "resp_ct", "model": "gpt-luna", "output": [{"type": "message", "role": "assistant", "content": []}]
+    })).unwrap();
+    let app = Router::new().fallback(any(move || {
+        let json_body = json_body.clone();
+        async move {
+            Response::builder()
+                .status(200)
+                .header("content-type", "Application/JSON; charset=utf-8")
+                .body(Body::from(json_body))
+                .unwrap()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (processor, config) = processor_and_config(port, 32 * 1024 * 1024);
+    let (downstream, mut handle) = common::scripted_peer(32);
+    let metrics = Arc::new(oxa_guard::metrics::Metrics::new());
+    let proxy = Arc::new(Proxy::new(&config).unwrap());
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(run_http_connection(
+        downstream,
+        processor,
+        proxy,
+        metrics,
+        shutdown_rx,
+    ));
+    handle.push(text_message_create()).await;
+    let first = text_json(&common::recv_timeout(&mut handle).await);
+    assert_eq!(
+        first["type"], "response.created",
+        "case-insensitive JSON content-type failed: {first}"
+    );
+    close_common_http(&mut handle, task).await;
+
+    // Interrupt with mismatched response_id does not emit accepted/incomplete
+    let (port, _req, _cancel, tx, _mock) =
+        spawn_sse_streaming(sse_block(&created_event("resp_real"))).await;
+    let (processor, config) = processor_and_config(port, 32 * 1024 * 1024);
+    let (downstream, mut handle) = common::scripted_peer(32);
+    let metrics = Arc::new(oxa_guard::metrics::Metrics::new());
+    let proxy = Arc::new(Proxy::new(&config).unwrap());
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(run_http_connection(
+        downstream,
+        processor,
+        proxy,
+        metrics,
+        shutdown_rx,
+    ));
+    handle.push(text_message_create()).await;
+    assert_eq!(
+        text_json(&common::recv_timeout(&mut handle).await)["type"],
+        "response.created"
+    );
+    handle.push(common::text_message(json!({
+        "type": "response.interrupt", "response_id": "resp_other", "mode": "discard_partial_items"
+    }))).await;
+    let failed = text_json(&common::recv_timeout(&mut handle).await);
+    assert_eq!(
+        failed["type"], "response.interrupt.failed",
+        "expected failed, got {failed}"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), handle.next())
+            .await
+            .is_err(),
+        "must not emit accepted or incomplete after failed"
+    );
+    drop(tx);
+    close_common_http(&mut handle, task).await;
+}
+
+fn text_message_create() -> WsMessage {
+    common::text_message(json!({
+        "type": "response.create", "model": "gpt-6.3-astra", "input": "hi", "stream": true
+    }))
+}
+
+async fn close_common_http(
+    handle: &mut common::ScriptedPeerHandle,
+    task: tokio::task::JoinHandle<Result<(), WsConnectionError>>,
+) {
+    handle
+        .push(WsMessage::Close(Some(WsClose {
+            code: 1000,
+            reason: String::new(),
+        })))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+}
+
+#[tokio::test]
+async fn http_forward_error_records_duration_metric() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let (processor, config) = processor_and_config(dead_port, 32 * 1024 * 1024);
+    let metrics = Arc::new(oxa_guard::metrics::Metrics::new());
+    let before = metrics.encode();
+    let before_count = histogram_count(&before);
+    let proxy = Arc::new(Proxy::new(&config).unwrap());
+    let (downstream, mut handle) = common::scripted_peer(16);
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(run_http_connection(
+        downstream,
+        processor,
+        proxy,
+        metrics.clone(),
+        shutdown_rx,
+    ));
+    handle.push(text_message_create()).await;
+    let err = text_json(&common::recv_timeout(&mut handle).await);
+    assert_eq!(err["type"], "error");
+    close_common_http(&mut handle, task).await;
+    let after = metrics.encode();
+    let after_count = histogram_count(&after);
+    assert!(
+        after_count > before_count,
+        "expected request duration histogram incremented on forward failure\nbefore={before_count} after={after_count}"
+    );
+}
+
+fn histogram_count(metrics_text: &str) -> u64 {
+    for line in metrics_text.lines() {
+        if line.starts_with("oxa_guard_websocket_request_duration_seconds_count")
+            && let Some(v) = line.rsplit(' ').next()
+            && let Ok(n) = v.parse::<u64>()
+        {
+            return n;
+        }
+    }
+    0
+}
+
+#[tokio::test]
+async fn http_sse_tail_drained_and_connection_reused() {
+    let client_ports = Arc::new(tokio::sync::Mutex::new(Vec::<u16>::new()));
+    let client_ports_h = client_ports.clone();
+    let app = Router::new().fallback(any(
+        move |axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<
+            std::net::SocketAddr,
+        >,
+              _req: axum::extract::Request| {
+            let ports = client_ports_h.clone();
+            async move {
+                ports.lock().await.push(peer.port());
+                let head = format!(
+                    "data: {}\n\ndata: {}\n\n",
+                    created_event("resp_keepalive"),
+                    completed_event("resp_keepalive")
+                );
+                let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    tx.send(Ok(Bytes::from(head))).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+                });
+                let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap()
+    });
+
+    let (processor, config) = processor_and_config(port, 32 * 1024 * 1024);
+    let (downstream, mut handle) = common::scripted_peer(32);
+    let metrics = Arc::new(oxa_guard::metrics::Metrics::new());
+    let proxy = Arc::new(Proxy::new(&config).unwrap());
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(run_http_connection(
+        downstream,
+        processor,
+        proxy,
+        metrics,
+        shutdown_rx,
+    ));
+
+    for round in 0..2 {
+        handle.push(text_message_create()).await;
+        // Expect created and completed (no extra stream_error after completed)
+        assert_eq!(
+            text_json(&common::recv_timeout(&mut handle).await)["type"],
+            "response.created"
+        );
+        assert_eq!(
+            text_json(&common::recv_timeout(&mut handle).await)["type"],
+            "response.completed"
+        );
+        let extra = tokio::time::timeout(Duration::from_millis(100), handle.next()).await;
+        assert!(
+            extra.is_err(),
+            "round {round}: unexpected extra message after completed"
+        );
+    }
+    close_common_http(&mut handle, task).await;
+    let ports = client_ports.lock().await;
+    assert_eq!(ports.len(), 2);
+    assert_eq!(
+        ports[0], ports[1],
+        "expected keep-alive TCP connection reuse, got ports {ports:?}"
+    );
 }

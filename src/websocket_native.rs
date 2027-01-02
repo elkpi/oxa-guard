@@ -15,13 +15,14 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
-use crate::config::{RouteConfig, ServerConfig};
+use crate::config::ServerConfig;
 use crate::metrics::Metrics;
 use crate::proxy::{apply_upstream_auth, filter_request_headers, filter_response_headers};
 use crate::route::WsHandshakePlan;
 use crate::websocket::{
-    ClientData, CreateProcessor, ResponseRewrite, WsClose, WsConnectionError, WsMessage, WsPeer,
-    finish_websocket_request, is_terminal_event, patch_response_event, websocket_request_span,
+    ClientData, CreateProcessor, LogicalRequestGuard, ResponseRewrite, WsClose, WsConnectionError,
+    WsMessage, WsPeer, is_terminal_event, patch_response_event,
+    record_websocket_connection_finished,
 };
 
 const MAX_MESSAGE_BYTES_HEADER: &str = "x-codex-websocket-max-message-bytes";
@@ -130,12 +131,6 @@ enum NativeState {
     Streaming { response: ResponseRewrite },
 }
 
-struct ActiveNativeRequest {
-    route: RouteConfig,
-    span: tracing::Span,
-    started: std::time::Instant,
-}
-
 pub async fn run_native_connection<D: WsPeer, U: WsPeer>(
     downstream: D,
     upstream: U,
@@ -152,18 +147,7 @@ pub async fn run_native_connection<D: WsPeer, U: WsPeer>(
         shutdown,
     )
     .await;
-    match &result {
-        Ok(()) => metrics.record_websocket_connection("native_ws", "ok"),
-        Err(error) => {
-            metrics.record_websocket_connection("native_ws", "error");
-            let reason = match error {
-                WsConnectionError::Protocol(_) => "protocol",
-                WsConnectionError::Transport(_) => "transport",
-                WsConnectionError::Shutdown => "shutdown",
-            };
-            metrics.record_websocket_error(reason);
-        }
-    }
+    record_websocket_connection_finished(&metrics, "native_ws", &result);
     drop(active_guard);
     result
 }
@@ -176,6 +160,7 @@ async fn run_native_connection_inner<D: WsPeer, U: WsPeer>(
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), WsConnectionError> {
     if *shutdown.borrow() {
+        metrics.record_websocket_error("shutdown");
         close_both(&mut downstream, &mut upstream, 1001, "shutdown").await;
         return Ok(());
     }
@@ -183,7 +168,7 @@ async fn run_native_connection_inner<D: WsPeer, U: WsPeer>(
     let idle_timeout = processor.config().server.stream_idle_timeout;
     let mut state = NativeState::Idle;
     let mut stream_deadline: Option<Instant> = None;
-    let mut active_request: Option<ActiveNativeRequest> = None;
+    let mut active_request: Option<LogicalRequestGuard> = None;
 
     loop {
         let deadline = stream_deadline;
@@ -199,6 +184,7 @@ async fn run_native_connection_inner<D: WsPeer, U: WsPeer>(
             biased;
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
+                    metrics.record_websocket_error("shutdown");
                     close_both(&mut downstream, &mut upstream, 1001, "shutdown").await;
                     return Ok(());
                 }
@@ -219,10 +205,14 @@ async fn run_native_connection_inner<D: WsPeer, U: WsPeer>(
                     }
                     Err(error) => {
                         metrics.errors_total.inc();
-                        let _ = upstream.send(WsMessage::Close(Some(WsClose {
-                            code: 1011,
-                            reason: String::new(),
-                        }))).await;
+                        if matches!(error, WsConnectionError::MessageTooLarge) {
+                            close_both(&mut downstream, &mut upstream, 1009, "message too big").await;
+                        } else {
+                            let _ = upstream.send(WsMessage::Close(Some(WsClose {
+                                code: 1011,
+                                reason: String::new(),
+                            }))).await;
+                        }
                         return Err(error);
                     }
                 };
@@ -235,7 +225,7 @@ async fn run_native_connection_inner<D: WsPeer, U: WsPeer>(
                                 "websocket message too large".to_string(),
                             ));
                         }
-                        match processor.process(raw.clone()) {
+                        match processor.process(raw) {
                             Err(error) => {
                                 metrics.errors_total.inc();
                                 let value = error.to_wrapped_error();
@@ -258,16 +248,13 @@ async fn run_native_connection_inner<D: WsPeer, U: WsPeer>(
                                     ));
                                 }
                                 let response = create.response.clone();
-                                let route = create.route.clone();
-                                let request_span = websocket_request_span("native_ws", &route);
-                                let request_started = std::time::Instant::now();
-                                upstream.send(WsMessage::Text(create.raw.clone())).await?;
+                                let request_guard = LogicalRequestGuard::new(&metrics, "native_ws", &create.route);
+                                if let Err(error) = upstream.send(WsMessage::Text(create.raw)).await {
+                                    drop(request_guard);
+                                    return Err(error);
+                                }
                                 metrics.requests_total.inc();
-                                active_request = Some(ActiveNativeRequest {
-                                    route,
-                                    span: request_span,
-                                    started: request_started,
-                                });
+                                active_request = Some(request_guard);
                                 state = NativeState::Streaming { response };
                                 stream_deadline = Some(Instant::now() + idle_timeout);
                             }
@@ -296,18 +283,25 @@ async fn run_native_connection_inner<D: WsPeer, U: WsPeer>(
                 let message = match upstream_message {
                     Ok(Some(message)) => message,
                     Ok(None) => {
+                        metrics.errors_total.inc();
                         let _ = downstream.send(WsMessage::Close(Some(WsClose {
                             code: 1011,
                             reason: "upstream closed".to_string(),
                         }))).await;
-                        return Ok(());
+                        return Err(WsConnectionError::Transport(
+                            "upstream websocket closed without close frame".to_string(),
+                        ));
                     }
                     Err(error) => {
                         metrics.errors_total.inc();
-                        let _ = downstream.send(WsMessage::Close(Some(WsClose {
-                            code: 1011,
-                            reason: "upstream error".to_string(),
-                        }))).await;
+                        if matches!(error, WsConnectionError::MessageTooLarge) {
+                            close_both(&mut downstream, &mut upstream, 1009, "message too big").await;
+                        } else {
+                            let _ = downstream.send(WsMessage::Close(Some(WsClose {
+                                code: 1011,
+                                reason: "upstream error".to_string(),
+                            }))).await;
+                        }
                         return Err(error);
                     }
                 };
@@ -341,14 +335,8 @@ async fn run_native_connection_inner<D: WsPeer, U: WsPeer>(
                         if matches!(state, NativeState::Streaming { .. }) {
                             stream_deadline = Some(Instant::now() + idle_timeout);
                             if terminal {
-                                if let Some(active) = active_request.take() {
-                                    finish_websocket_request(
-                                        &metrics,
-                                        "native_ws",
-                                        &active.route,
-                                        &active.span,
-                                        active.started,
-                                    );
+                                if let Some(guard) = active_request.take() {
+                                    guard.finish();
                                 }
                                 state = NativeState::Idle;
                                 stream_deadline = None;
@@ -392,15 +380,10 @@ async fn close_both<D: WsPeer, U: WsPeer>(
     let _ = upstream.send(close).await;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HttpFallbackReason {
-    UnsupportedStatus(StatusCode),
-}
-
 #[derive(Debug)]
 pub enum NativeConnect {
     Upgraded(Box<NativeUpstream>),
-    Fallback(HttpFallbackReason),
+    Fallback(StatusCode),
     Reject(axum::response::Response),
 }
 
@@ -430,7 +413,7 @@ pub async fn connect_native(
         .max_frame_size(Some(config.max_body_bytes));
     let result = tokio::time::timeout(
         config.upstream_connect_timeout,
-        connect_async_with_config(request, Some(websocket_config), false),
+        connect_async_with_config(request, Some(websocket_config), true),
     )
     .await
     .map_err(|_| WsConnectionError::Transport("websocket connect timed out".to_string()))?;
@@ -451,9 +434,7 @@ pub async fn connect_native(
                     | StatusCode::METHOD_NOT_ALLOWED
                     | StatusCode::NOT_IMPLEMENTED
             ) {
-                return Ok(NativeConnect::Fallback(
-                    HttpFallbackReason::UnsupportedStatus(status),
-                ));
+                return Ok(NativeConnect::Fallback(status));
             }
             let (parts, body) = (*response).into_parts();
             let mut headers = filter_response_headers(&parts.headers);
@@ -481,7 +462,9 @@ fn websocket_url(plan: &WsHandshakePlan) -> Result<url::Url, WsConnectionError> 
     url.set_scheme(scheme)
         .map_err(|_| WsConnectionError::Transport("invalid websocket scheme".to_string()))?;
     url.set_path(&plan.key.path);
-    url.set_query(plan.key.query.as_deref());
+    if let Some(query) = plan.key.query.as_deref().filter(|q| !q.is_empty()) {
+        url.set_query(Some(query));
+    }
     Ok(url)
 }
 
@@ -495,6 +478,7 @@ fn end_to_end_response_headers(headers: &HeaderMap) -> HeaderMap {
 
 fn map_ws_error(error: WsError) -> WsConnectionError {
     match error {
+        WsError::Capacity(_) => WsConnectionError::MessageTooLarge,
         WsError::Io(error) => {
             WsConnectionError::Transport(format!("websocket io error: {}", error.kind()))
         }

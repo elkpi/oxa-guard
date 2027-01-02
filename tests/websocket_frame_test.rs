@@ -484,8 +484,41 @@ fn ws_connection_error_display_variants() {
             .to_string()
             .contains("transport error")
     );
-    assert_eq!(
-        WsConnectionError::Shutdown.to_string(),
-        "websocket shutdown"
+    assert!(
+        WsConnectionError::MessageTooLarge
+            .to_string()
+            .contains("too large")
     );
+    assert_eq!(
+        WsConnectionError::MessageTooLarge.metric_reason(),
+        "protocol"
+    );
+    assert_eq!(
+        WsConnectionError::Protocol("x".into()).metric_reason(),
+        "protocol"
+    );
+    assert_eq!(
+        WsConnectionError::Transport("x".into()).metric_reason(),
+        "transport"
+    );
+}
+
+#[test]
+fn connection_key_normalizes_empty_query() {
+    let route = toml::from_str::<Config>(
+        r#"
+[upstreams.u]
+base_url = "http://127.0.0.1:1"
+[[routes]]
+name = "r"
+match = { path_prefix = "/" }
+upstream = "u"
+"#,
+    )
+    .unwrap()
+    .routes
+    .remove(0);
+    let none_key = oxa_guard::route::websocket_connection_key(&route, "/v1/responses", None);
+    let empty_key = oxa_guard::route::websocket_connection_key(&route, "/v1/responses", Some(""));
+    assert_eq!(none_key, empty_key);
 }

@@ -1,6 +1,5 @@
 use std::fmt;
 use std::sync::Arc;
-use std::time::Instant;
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
@@ -165,6 +164,7 @@ impl CreateProcessor {
             restore: false,
         };
         let mut outbound = raw;
+        let mut rewritten = false;
         if route.action == Action::Guard {
             let Some(guard_name) = route.guard.as_deref() else {
                 return Err(WsRequestError::new(
@@ -186,6 +186,7 @@ impl CreateProcessor {
                         original_model,
                     };
                     outbound = Bytes::from(rewrite.body);
+                    rewritten = true;
                 }
                 Ok(None) => {
                     return Err(WsRequestError::new(
@@ -217,14 +218,19 @@ impl CreateProcessor {
                 )
             })?;
             outbound = Bytes::from(transformed);
+            rewritten = true;
         }
-        let value: Value = serde_json::from_slice(&outbound).map_err(|_| {
-            WsRequestError::new(
-                StatusCode::BAD_GATEWAY,
-                "transform_failed",
-                "rewritten request message is not valid JSON",
-            )
-        })?;
+        let value: Value = if rewritten {
+            serde_json::from_slice(&outbound).map_err(|_| {
+                WsRequestError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "transform_failed",
+                    "rewritten request message is not valid JSON",
+                )
+            })?
+        } else {
+            original_value
+        };
         Ok(ClientData::Create(Box::new(PreparedCreate {
             route,
             value,
@@ -304,7 +310,16 @@ pub fn is_terminal_event(value: &Value) -> bool {
 pub enum WsConnectionError {
     Protocol(String),
     Transport(String),
-    Shutdown,
+    MessageTooLarge,
+}
+
+impl WsConnectionError {
+    pub fn metric_reason(&self) -> &'static str {
+        match self {
+            Self::Protocol(_) | Self::MessageTooLarge => "protocol",
+            Self::Transport(_) => "transport",
+        }
+    }
 }
 
 impl fmt::Display for WsConnectionError {
@@ -312,7 +327,7 @@ impl fmt::Display for WsConnectionError {
         match self {
             Self::Protocol(message) => write!(formatter, "websocket protocol error: {message}"),
             Self::Transport(message) => write!(formatter, "websocket transport error: {message}"),
-            Self::Shutdown => formatter.write_str("websocket shutdown"),
+            Self::MessageTooLarge => formatter.write_str("websocket message too large"),
         }
     }
 }
@@ -448,34 +463,76 @@ fn is_axum_normal_reset(error: &axum::Error) -> bool {
     })
 }
 
-pub(crate) fn websocket_request_span(transport: &str, route: &RouteConfig) -> tracing::Span {
-    let guard = route.guard.as_deref().unwrap_or("none");
-    let span = tracing::info_span!(
-        "websocket_request",
-        transport = transport,
-        route = %route.name,
-        guard = guard
-    );
-    tracing::info!(
-        parent: &span,
-        "websocket request started"
-    );
-    span
+pub struct LogicalRequestGuard {
+    metrics: Arc<Metrics>,
+    transport: &'static str,
+    route: RouteConfig,
+    span: tracing::Span,
+    started: std::time::Instant,
+    finished: bool,
 }
 
-pub(crate) fn finish_websocket_request(
+impl LogicalRequestGuard {
+    pub fn new(metrics: &Arc<Metrics>, transport: &'static str, route: &RouteConfig) -> Self {
+        let guard_label = route.guard.as_deref().unwrap_or("none");
+        let span = tracing::info_span!(
+            "websocket_request",
+            transport = transport,
+            route = %route.name,
+            guard = guard_label
+        );
+        tracing::info!(parent: &span, "websocket request started");
+        Self {
+            metrics: Arc::clone(metrics),
+            transport,
+            route: route.clone(),
+            span,
+            started: std::time::Instant::now(),
+            finished: false,
+        }
+    }
+
+    pub fn finish(mut self) {
+        self.emit("completed");
+        self.finished = true;
+    }
+
+    fn emit(&self, outcome: &str) {
+        let duration = self.started.elapsed();
+        let guard_label = self.route.guard.as_deref().unwrap_or("none");
+        self.metrics.observe_websocket_request(
+            self.transport,
+            &self.route.name,
+            guard_label,
+            duration.as_secs_f64(),
+        );
+        tracing::info!(
+            parent: &self.span,
+            duration_ms = duration.as_millis() as u64,
+            outcome = outcome,
+            "websocket request completed"
+        );
+    }
+}
+
+impl Drop for LogicalRequestGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.emit("ended");
+        }
+    }
+}
+
+pub(crate) fn record_websocket_connection_finished(
     metrics: &Metrics,
     transport: &str,
-    route: &RouteConfig,
-    span: &tracing::Span,
-    started: Instant,
+    result: &Result<(), WsConnectionError>,
 ) {
-    let guard = route.guard.as_deref().unwrap_or("none");
-    let duration = started.elapsed();
-    metrics.observe_websocket_request(transport, &route.name, guard, duration.as_secs_f64());
-    tracing::info!(
-        parent: span,
-        duration_ms = duration.as_millis() as u64,
-        "websocket request completed"
-    );
+    match result {
+        Ok(()) => metrics.record_websocket_connection(transport, "ok"),
+        Err(error) => {
+            metrics.record_websocket_connection(transport, "error");
+            metrics.record_websocket_error(error.metric_reason());
+        }
+    }
 }

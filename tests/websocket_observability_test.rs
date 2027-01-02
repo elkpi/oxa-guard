@@ -94,6 +94,13 @@ fn websocket_metrics_have_bounded_labels() {
             "metrics contain unbounded label {forbidden}:\n{text}"
         );
     }
+    metrics.record_websocket_connection("evil-transport", "evil-outcome");
+    metrics.record_websocket_error("evil-reason");
+    metrics.observe_websocket_request("evil-transport", "codex-main", "codex_review", 0.1);
+    let text = metrics.encode();
+    for evil in ["evil-transport", "evil-outcome", "evil-reason"] {
+        assert!(!text.contains(evil), "unbounded label value leaked: {evil}");
+    }
     drop(active);
 }
 

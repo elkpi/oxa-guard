@@ -14,9 +14,7 @@ use oxa_guard::logging;
 use oxa_guard::metrics::Metrics;
 use oxa_guard::route::{RequestMeta, RouteMatcher, WsHandshakePlan};
 use oxa_guard::websocket::{CreateProcessor, WsClose, WsConnectionError, WsMessage, WsPeer};
-use oxa_guard::websocket_native::{
-    HttpFallbackReason, NativeConnect, connect_native, run_native_connection,
-};
+use oxa_guard::websocket_native::{NativeConnect, connect_native, run_native_connection};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -205,7 +203,7 @@ async fn only_explicit_unsupported_statuses_fall_back() {
             .await
             .unwrap();
         match result {
-            NativeConnect::Fallback(HttpFallbackReason::UnsupportedStatus(value)) => {
+            NativeConnect::Fallback(value) => {
                 assert_eq!(value, StatusCode::from_u16(status).unwrap());
             }
             _ => panic!("expected fallback for status {status}"),
@@ -896,5 +894,73 @@ async fn native_upstream_eof_closes_downstream() {
         .await
         .unwrap()
         .unwrap();
-    assert!(result.is_ok());
+    assert!(
+        matches!(result, Err(WsConnectionError::Transport(_))),
+        "unexpected: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn native_message_too_large_errors_close_1009() {
+    // Downstream oversized
+    let (mut downstream, mut upstream, task) = spawn_with(processor_fixture(), false);
+    downstream
+        .to_peer
+        .send(Err(WsConnectionError::MessageTooLarge))
+        .await
+        .unwrap();
+    assert_eq!(close_code(&recv_timeout(&mut downstream).await), Some(1009));
+    assert_eq!(close_code(&recv_timeout(&mut upstream).await), Some(1009));
+    let result = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(WsConnectionError::MessageTooLarge)));
+
+    // Upstream oversized
+    let (mut downstream, mut upstream, task) = spawn_with(processor_fixture(), false);
+    upstream
+        .to_peer
+        .send(Err(WsConnectionError::MessageTooLarge))
+        .await
+        .unwrap();
+    assert_eq!(close_code(&recv_timeout(&mut downstream).await), Some(1009));
+    let _ = close_code(&recv_timeout(&mut upstream).await);
+    let result = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(WsConnectionError::MessageTooLarge)));
+}
+
+#[tokio::test]
+async fn native_tungstenite_capacity_maps_to_message_too_large() {
+    use futures_util::SinkExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(
+            "x".repeat(500).into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    });
+    let (config, plan) = config_and_plan(port, "", "/v1/responses");
+    let mut server_config = config.server.clone();
+    server_config.max_body_bytes = 64;
+    let result = connect_native(&server_config, &plan, &HeaderMap::new())
+        .await
+        .unwrap();
+    let NativeConnect::Upgraded(mut upstream) = result else {
+        panic!("expected native upgrade");
+    };
+    let recv = upstream.recv().await;
+    assert!(
+        matches!(recv, Err(WsConnectionError::MessageTooLarge)),
+        "expected MessageTooLarge, got {recv:?}"
+    );
+    server_task.await.unwrap();
 }

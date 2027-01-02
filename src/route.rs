@@ -126,7 +126,7 @@ pub fn websocket_connection_key(
             .rewrite_path
             .clone()
             .unwrap_or_else(|| path.to_string()),
-        query: query.map(str::to_string),
+        query: query.filter(|q| !q.is_empty()).map(str::to_string),
     }
 }
 

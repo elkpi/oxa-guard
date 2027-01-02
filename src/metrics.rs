@@ -158,8 +158,9 @@ impl Metrics {
     pub fn record_websocket_connection(&self, transport: &str, outcome: &str) {
         self.websocket_connections_total
             .get_or_create(&WsConnectionLabels {
-                transport: transport.to_string(),
-                outcome: outcome.to_string(),
+                transport: bounded_label(transport, &["native_ws", "http_sse", "none"], "none")
+                    .to_string(),
+                outcome: bounded_label(outcome, &["ok", "error", "rejected"], "error").to_string(),
             })
             .inc();
     }
@@ -168,7 +169,8 @@ impl Metrics {
         let gauge = self
             .websocket_active_connections
             .get_or_create(&TransportLabel {
-                transport: transport.to_string(),
+                transport: bounded_label(transport, &["native_ws", "http_sse"], "http_sse")
+                    .to_string(),
             })
             .clone();
         gauge.inc();
@@ -178,7 +180,8 @@ impl Metrics {
     pub fn record_websocket_fallback(&self, reason: &str) {
         self.websocket_fallback_total
             .get_or_create(&ReasonLabel {
-                reason: reason.to_string(),
+                reason: bounded_label(reason, &["unsupported_status", "disabled"], "disabled")
+                    .to_string(),
             })
             .inc();
     }
@@ -198,7 +201,12 @@ impl Metrics {
     pub fn record_websocket_error(&self, reason: &str) {
         self.websocket_errors_total
             .get_or_create(&ReasonLabel {
-                reason: reason.to_string(),
+                reason: bounded_label(
+                    reason,
+                    &["protocol", "transport", "shutdown", "handshake"],
+                    "transport",
+                )
+                .to_string(),
             })
             .inc();
     }
@@ -212,7 +220,8 @@ impl Metrics {
     ) {
         self.websocket_request_duration_seconds
             .get_or_create(&WsRequestLabels {
-                transport: transport.to_string(),
+                transport: bounded_label(transport, &["native_ws", "http_sse"], "http_sse")
+                    .to_string(),
                 route: route.to_string(),
                 guard: guard.to_string(),
             })
@@ -224,4 +233,12 @@ impl Default for Metrics {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn bounded_label<'a>(value: &str, allowed: &[&'a str], default: &'a str) -> &'a str {
+    allowed
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == value)
+        .unwrap_or(default)
 }

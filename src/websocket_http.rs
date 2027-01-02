@@ -1,9 +1,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::Request;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::StreamExt;
 use http::header::{ACCEPT, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
@@ -12,12 +13,12 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until};
 
 use crate::metrics::Metrics;
-use crate::proxy::{Proxy, filter_request_headers};
+use crate::proxy::{Proxy, filter_request_headers, read_limited_body};
 use crate::sse::SseParser;
 use crate::websocket::{
-    ClientData, CreateProcessor, PreparedCreate, ResponseRewrite, WsClose, WsConnectionError,
-    WsMessage, WsPeer, WsRequestError, finish_websocket_request, is_terminal_event,
-    patch_response_event, websocket_request_span,
+    ClientData, CreateProcessor, LogicalRequestGuard, PreparedCreate, ResponseRewrite, WsClose,
+    WsConnectionError, WsMessage, WsPeer, WsRequestError, is_terminal_event, patch_response_event,
+    record_websocket_connection_finished,
 };
 
 const WS_ONLY_HEADERS: [&str; 5] = [
@@ -308,22 +309,10 @@ pub fn prepare_http_action(
             "request message must be a JSON object",
         ));
     };
-    if object.contains_key("generate") {
-        return Err(WsRequestError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "generate is not supported for HTTP fallback",
-        ));
-    }
-    if object.contains_key("previous_response_id") {
-        return Err(WsRequestError::new(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "previous_response_id is not supported for HTTP fallback",
-        ));
-    }
     let mut body_object = object.clone();
     body_object.remove("type");
+    body_object.remove("generate");
+    body_object.remove("previous_response_id");
     let body = serde_json::to_vec(&Value::Object(body_object)).map_err(|_| {
         WsRequestError::new(
             StatusCode::BAD_GATEWAY,
@@ -339,9 +328,9 @@ pub fn prepare_http_action(
         ));
     }
 
-    let path_and_query = match processor.query() {
-        Some(query) if !query.is_empty() => format!("{}?{query}", processor.path()),
-        _ => processor.path().to_string(),
+    let path_and_query = match processor.query().filter(|q| !q.is_empty()) {
+        Some(query) => format!("{}?{query}", processor.path()),
+        None => processor.path().to_string(),
     };
     let uri: Uri = path_and_query.parse().map_err(|_| {
         WsRequestError::new(
@@ -425,18 +414,7 @@ pub async fn run_http_connection<D: WsPeer>(
     let result =
         run_http_connection_inner(downstream, processor, proxy, Arc::clone(&metrics), shutdown)
             .await;
-    match &result {
-        Ok(()) => metrics.record_websocket_connection("http_sse", "ok"),
-        Err(error) => {
-            metrics.record_websocket_connection("http_sse", "error");
-            let reason = match error {
-                WsConnectionError::Protocol(_) => "protocol",
-                WsConnectionError::Transport(_) => "transport",
-                WsConnectionError::Shutdown => "shutdown",
-            };
-            metrics.record_websocket_error(reason);
-        }
-    }
+    record_websocket_connection_finished(&metrics, "http_sse", &result);
     drop(active_guard);
     result
 }
@@ -450,6 +428,7 @@ async fn run_http_connection_inner<D: WsPeer>(
 ) -> Result<(), WsConnectionError> {
     let max_body_bytes = processor.config().server.max_body_bytes;
     if *shutdown.borrow() {
+        metrics.record_websocket_error("shutdown");
         let _ = send_close(&mut downstream, 1001, "shutdown").await;
         return Ok(());
     }
@@ -458,6 +437,7 @@ async fn run_http_connection_inner<D: WsPeer>(
             biased;
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
+                    metrics.record_websocket_error("shutdown");
                     let _ = send_close(&mut downstream, 1001, "shutdown").await;
                     return Ok(());
                 }
@@ -495,10 +475,8 @@ async fn run_http_connection_inner<D: WsPeer>(
                             }
                             ClientData::Create(create) => {
                                 metrics.requests_total.inc();
-                                let request_route = create.route.clone();
-                                let request_span =
-                                    websocket_request_span("http_sse", &request_route);
-                                let request_started = std::time::Instant::now();
+                                let request_guard =
+                                    LogicalRequestGuard::new(&metrics, "http_sse", &create.route);
                                 let action = match prepare_http_action(&processor, &create) {
                                     Ok(action) => action,
                                     Err(error) => {
@@ -516,28 +494,15 @@ async fn run_http_connection_inner<D: WsPeer>(
                                         metrics.record_websocket_warmup_emulated();
                                         send_json_value(&mut downstream, &created).await?;
                                         send_json_value(&mut downstream, &completed).await?;
-                                        finish_websocket_request(
-                                            &metrics,
-                                            "http_sse",
-                                            &request_route,
-                                            &request_span,
-                                            request_started,
-                                        );
+                                        request_guard.finish();
                                     }
                                     HttpCreateAction::FullRetry { error } => {
                                         metrics.record_websocket_full_retry();
                                         send_json_value(&mut downstream, &error).await?;
-                                        finish_websocket_request(
-                                            &metrics,
-                                            "http_sse",
-                                            &request_route,
-                                            &request_span,
-                                            request_started,
-                                        );
+                                        request_guard.finish();
                                     }
                                     HttpCreateAction::Forward { request } => {
                                         let route = create.route.clone();
-                                        let rewrite = create.response.clone();
                                         let upstream = match proxy.forward_upstream(request, &route).await {
                                             Ok(upstream) => upstream,
                                             Err(_) => {
@@ -553,26 +518,25 @@ async fn run_http_connection_inner<D: WsPeer>(
                                             }
                                         };
                                         let mut stream_shutdown = shutdown.clone();
-                                        let outcome = drive_http_response(
-                                            &mut downstream,
-                                            upstream,
-                                            rewrite,
+                                        let ctx = HttpStreamContext {
+                                            rewrite: create.response.clone(),
                                             max_body_bytes,
-                                            &processor,
-                                            &metrics,
-                                            &mut stream_shutdown,
-                                        )
-                                        .await?;
-                                        finish_websocket_request(
-                                            &metrics,
-                                            "http_sse",
-                                            &request_route,
-                                            &request_span,
-                                            request_started,
-                                        );
+                                            processor: &processor,
+                                            metrics: &metrics,
+                                            shutdown: &mut stream_shutdown,
+                                        };
+                                        let outcome =
+                                            drive_http_response(&mut downstream, upstream, ctx)
+                                                .await?;
                                         match outcome {
-                                            HttpOutcome::Idle => continue,
-                                            HttpOutcome::Closed | HttpOutcome::Shutdown => {
+                                            HttpOutcome::Idle => {
+                                                request_guard.finish();
+                                            }
+                                            HttpOutcome::Closed => {
+                                                return Ok(());
+                                            }
+                                            HttpOutcome::Shutdown => {
+                                                metrics.record_websocket_error("shutdown");
                                                 return Ok(());
                                             }
                                             HttpOutcome::Interrupted {
@@ -586,22 +550,21 @@ async fn run_http_connection_inner<D: WsPeer>(
                                                     &response_id,
                                                     &rewrite,
                                                 ) {
-                                                Ok([accepted, incomplete]) => {
-                                                    send_json_value(&mut downstream, &accepted)
+                                                    Ok([accepted, incomplete]) => {
+                                                        send_json_value(&mut downstream, &accepted).await?;
+                                                        send_json_value(&mut downstream, &incomplete).await?;
+                                                    }
+                                                    Err(error) => {
+                                                        metrics.errors_total.inc();
+                                                        tracing::warn!(%error, "failed to build interrupted events");
+                                                        send_json_value(
+                                                            &mut downstream,
+                                                            &interrupt_failed(&response_id),
+                                                        )
                                                         .await?;
-                                                    send_json_value(&mut downstream, &incomplete)
-                                                        .await?;
+                                                    }
                                                 }
-                                                Err(error) => {
-                                                    metrics.errors_total.inc();
-                                                    tracing::warn!(%error, "failed to build interrupted events");
-                                                    send_json_value(
-                                                        &mut downstream,
-                                                        &interrupt_failed(&response_id),
-                                                    )
-                                                    .await?;
-                                                }
-                                            }
+                                                request_guard.finish();
                                             }
                                             HttpOutcome::InterruptFailed { response_id } => {
                                                 send_json_value(
@@ -609,6 +572,7 @@ async fn run_http_connection_inner<D: WsPeer>(
                                                     &interrupt_failed(&response_id),
                                                 )
                                                 .await?;
+                                                request_guard.finish();
                                             }
                                         }
                                     }
@@ -634,20 +598,24 @@ async fn run_http_connection_inner<D: WsPeer>(
     }
 }
 
+struct HttpStreamContext<'a> {
+    rewrite: ResponseRewrite,
+    max_body_bytes: usize,
+    processor: &'a CreateProcessor,
+    metrics: &'a Metrics,
+    shutdown: &'a mut watch::Receiver<bool>,
+}
+
 async fn drive_http_response<D: WsPeer>(
     downstream: &mut D,
     upstream: reqwest::Response,
-    rewrite: ResponseRewrite,
-    max_body_bytes: usize,
-    processor: &CreateProcessor,
-    metrics: &Metrics,
-    shutdown: &mut watch::Receiver<bool>,
+    ctx: HttpStreamContext<'_>,
 ) -> Result<HttpOutcome, WsConnectionError> {
     let status = upstream.status();
     let headers = upstream.headers().clone();
     if !status.is_success() {
-        metrics.errors_total.inc();
-        let body = match read_limited_body(upstream, max_body_bytes).await {
+        ctx.metrics.errors_total.inc();
+        let body = match read_limited_body(upstream, ctx.max_body_bytes).await {
             Ok(Some(body)) => body,
             _ => Bytes::new(),
         };
@@ -659,30 +627,21 @@ async fn drive_http_response<D: WsPeer>(
         .get(CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
-        .to_string();
+        .trim()
+        .to_ascii_lowercase();
     let metadata = HttpResponseConverter::metadata_event(&headers);
     if content_type.starts_with("text/event-stream") {
-        let converter = HttpResponseConverter::new(rewrite.clone());
+        let converter = HttpResponseConverter::new(ctx.rewrite.clone());
         if let Some(metadata) = metadata {
             send_json_value(downstream, &metadata).await?;
         }
-        return drive_sse_stream(
-            downstream,
-            upstream,
-            converter,
-            rewrite,
-            max_body_bytes,
-            processor,
-            metrics,
-            shutdown,
-        )
-        .await;
+        return drive_sse_stream(downstream, upstream, converter, ctx).await;
     }
     if content_type.starts_with("application/json") {
-        let body = match read_limited_body(upstream, max_body_bytes).await {
+        let body = match read_limited_body(upstream, ctx.max_body_bytes).await {
             Ok(Some(body)) => body,
             Ok(None) => {
-                metrics.errors_total.inc();
+                ctx.metrics.errors_total.inc();
                 send_ws_error(
                     downstream,
                     StatusCode::PAYLOAD_TOO_LARGE,
@@ -693,7 +652,7 @@ async fn drive_http_response<D: WsPeer>(
                 return Ok(HttpOutcome::Idle);
             }
             Err(_) => {
-                metrics.errors_total.inc();
+                ctx.metrics.errors_total.inc();
                 send_ws_error(
                     downstream,
                     StatusCode::BAD_GATEWAY,
@@ -707,7 +666,7 @@ async fn drive_http_response<D: WsPeer>(
         let value: Value = match serde_json::from_slice(&body) {
             Ok(value) => value,
             Err(_) => {
-                metrics.errors_total.inc();
+                ctx.metrics.errors_total.inc();
                 send_ws_error(
                     downstream,
                     StatusCode::BAD_GATEWAY,
@@ -718,10 +677,10 @@ async fn drive_http_response<D: WsPeer>(
                 return Ok(HttpOutcome::Idle);
             }
         };
-        let events = match HttpResponseConverter::from_json(value, rewrite) {
+        let events = match HttpResponseConverter::from_json(value, ctx.rewrite) {
             Ok(events) => events,
             Err(_) => {
-                metrics.errors_total.inc();
+                ctx.metrics.errors_total.inc();
                 send_ws_error(
                     downstream,
                     StatusCode::BAD_GATEWAY,
@@ -740,7 +699,7 @@ async fn drive_http_response<D: WsPeer>(
         }
         return Ok(HttpOutcome::Idle);
     }
-    metrics.errors_total.inc();
+    ctx.metrics.errors_total.inc();
     send_ws_error(
         downstream,
         StatusCode::BAD_GATEWAY,
@@ -751,18 +710,13 @@ async fn drive_http_response<D: WsPeer>(
     Ok(HttpOutcome::Idle)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn drive_sse_stream<D: WsPeer>(
     downstream: &mut D,
     upstream: reqwest::Response,
     mut converter: HttpResponseConverter,
-    rewrite: ResponseRewrite,
-    max_body_bytes: usize,
-    processor: &CreateProcessor,
-    metrics: &Metrics,
-    shutdown: &mut watch::Receiver<bool>,
+    ctx: HttpStreamContext<'_>,
 ) -> Result<HttpOutcome, WsConnectionError> {
-    let idle_timeout = processor.config().server.stream_idle_timeout;
+    let idle_timeout = ctx.processor.config().server.stream_idle_timeout;
     let mut stream = upstream.bytes_stream();
     let mut deadline = Instant::now() + idle_timeout;
     loop {
@@ -770,14 +724,14 @@ async fn drive_sse_stream<D: WsPeer>(
         tokio::pin!(timeout);
         tokio::select! {
             biased;
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
+            changed = ctx.shutdown.changed() => {
+                if changed.is_err() || *ctx.shutdown.borrow() {
                     let _ = send_close(downstream, 1001, "shutdown").await;
                     return Ok(HttpOutcome::Shutdown);
                 }
             }
             _ = &mut timeout => {
-                metrics.errors_total.inc();
+                ctx.metrics.errors_total.inc();
                 let _ = send_close(downstream, 1001, "idle timeout").await;
                 return Err(WsConnectionError::Protocol(
                     "HTTP SSE stream idle timeout".to_string(),
@@ -788,42 +742,46 @@ async fn drive_sse_stream<D: WsPeer>(
                     Ok(Some(message)) => message,
                     Ok(None) => return Ok(HttpOutcome::Closed),
                     Err(error) => {
-                        metrics.errors_total.inc();
+                        ctx.metrics.errors_total.inc();
                         return Err(error);
                     }
                 };
                 match message {
                     WsMessage::Text(raw) => {
-                        if raw.len() > max_body_bytes {
-                            metrics.errors_total.inc();
+                        if raw.len() > ctx.max_body_bytes {
+                            ctx.metrics.errors_total.inc();
                             let _ = send_close(downstream, 1009, "message too big").await;
                             return Err(WsConnectionError::Protocol(
                                 "websocket message too large".to_string(),
                             ));
                         }
-                        match processor.process(raw) {
+                        match ctx.processor.process(raw) {
                             Err(error) => {
-                                metrics.errors_total.inc();
+                                ctx.metrics.errors_total.inc();
                                 send_json_value(downstream, &error.to_wrapped_error()).await?;
                             }
                             Ok(ClientData::Interrupt { response_id, .. }) => {
-                                if let Some(created) = converter.created_template().cloned()
-                                    && created
-                                        .get("response")
-                                        .and_then(|response| response.get("id"))
-                                        .and_then(Value::as_str)
-                                        .is_some()
-                                {
+                                let matching_created = converter
+                                    .created_template()
+                                    .filter(|created| {
+                                        created
+                                            .get("response")
+                                            .and_then(|response| response.get("id"))
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|id| id == response_id)
+                                    })
+                                    .cloned();
+                                if let Some(created) = matching_created {
                                     return Ok(HttpOutcome::Interrupted {
                                         created,
                                         response_id,
-                                        rewrite: rewrite.clone(),
+                                        rewrite: ctx.rewrite.clone(),
                                     });
                                 }
                                 return Ok(HttpOutcome::InterruptFailed { response_id });
                             }
                             Ok(ClientData::Create(_)) => {
-                                metrics.errors_total.inc();
+                                ctx.metrics.errors_total.inc();
                                 let _ = send_close(downstream, 1008, "pipelined create").await;
                                 return Err(WsConnectionError::Protocol(
                                     "concurrent response.create on one HTTP stream".to_string(),
@@ -832,7 +790,7 @@ async fn drive_sse_stream<D: WsPeer>(
                         }
                     }
                     WsMessage::Binary(_) => {
-                        metrics.errors_total.inc();
+                        ctx.metrics.errors_total.inc();
                         let _ = send_close(downstream, 1003, "binary unsupported").await;
                         return Err(WsConnectionError::Protocol(
                             "binary websocket message unsupported".to_string(),
@@ -859,11 +817,17 @@ async fn drive_sse_stream<D: WsPeer>(
                                     downstream.send(WsMessage::Text(event.payload)).await?;
                                 }
                                 if terminal {
+                                    drain_sse_tail(
+                                        &mut stream,
+                                        ctx.max_body_bytes,
+                                        Duration::from_secs(2),
+                                    )
+                                    .await;
                                     return Ok(HttpOutcome::Idle);
                                 }
                             }
                             Err(_) => {
-                                metrics.errors_total.inc();
+                                ctx.metrics.errors_total.inc();
                                 send_ws_error(
                                     downstream,
                                     StatusCode::BAD_GATEWAY,
@@ -876,7 +840,7 @@ async fn drive_sse_stream<D: WsPeer>(
                         }
                     }
                     Some(Err(_)) => {
-                        metrics.errors_total.inc();
+                        ctx.metrics.errors_total.inc();
                         send_ws_error(
                             downstream,
                             StatusCode::BAD_GATEWAY,
@@ -887,8 +851,10 @@ async fn drive_sse_stream<D: WsPeer>(
                         return Ok(HttpOutcome::Idle);
                     }
                     None => {
-                        metrics.errors_total.inc();
-                        let _ = converter.finish();
+                        ctx.metrics.errors_total.inc();
+                        if let Err(error) = converter.finish() {
+                            tracing::debug!(%error, "upstream SSE stream ended before terminal event");
+                        }
                         send_ws_error(
                             downstream,
                             StatusCode::BAD_GATEWAY,
@@ -904,20 +870,29 @@ async fn drive_sse_stream<D: WsPeer>(
     }
 }
 
-async fn read_limited_body(
-    response: reqwest::Response,
-    limit: usize,
-) -> Result<Option<Bytes>, reqwest::Error> {
-    let mut stream = response.bytes_stream();
-    let mut buffer = BytesMut::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        if buffer.len().saturating_add(chunk.len()) > limit {
-            return Ok(None);
+/// Drains trailing SSE bytes (such as `[DONE]` and comments) without forwarding them,
+/// so HTTP/1.1 upstream connections can be returned to reqwest's keep-alive pool.
+async fn drain_sse_tail<S>(stream: &mut S, limit: usize, timeout: Duration)
+where
+    S: futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Unpin,
+{
+    let deadline = Instant::now() + timeout;
+    let mut drained = 0_usize;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
         }
-        buffer.extend_from_slice(&chunk);
+        match tokio::time::timeout(remaining, stream.next()).await {
+            Ok(Some(Ok(chunk))) => {
+                drained = drained.saturating_add(chunk.len());
+                if drained > limit {
+                    return;
+                }
+            }
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => return,
+        }
     }
-    Ok(Some(buffer.freeze()))
 }
 
 pub(crate) fn interrupted_events(
