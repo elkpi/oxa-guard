@@ -35,25 +35,52 @@ upstream = "magpie"
 }
 
 #[test]
-fn reject_unknown_top_level_field() {
+fn ignores_unknown_fields_and_records_paths() {
     let path = write_tmp(
         "unknown.toml",
         r#"
+unknown_top = "abc"
+
 [server]
 listen = "127.0.0.1:3426"
-unknown_field = true
+unknown_server = true
+
+[logging]
+level = "debug"
+unknown_log = 123
 
 [upstreams.magpie]
 base_url = "http://127.0.0.1:3425"
+unknown_up = "x"
 
 [[routes]]
 name = "catch-all"
-match = { path_prefix = "/" }
+match = { path_prefix = "/", unknown_match = "bar" }
 action = "passthrough"
 upstream = "magpie"
+unknown_route = true
 "#,
     );
-    assert!(Config::load(&path).is_err());
+    let config = Config::load(&path).unwrap();
+    assert_eq!(config.logging.level, "debug");
+    assert_eq!(config.routes.len(), 1);
+    assert_eq!(config.routes[0].name, "catch-all");
+
+    let mut ignored = config.ignored_fields.clone();
+    ignored.sort();
+    assert_eq!(
+        ignored,
+        vec![
+            "logging.unknown_log".to_string(),
+            "routes[0].match.unknown_match".to_string(),
+            "routes[0].unknown_route".to_string(),
+            "server.unknown_server".to_string(),
+            "unknown_top".to_string(),
+            "upstreams.magpie.unknown_up".to_string(),
+        ],
+        "unexpected ignored fields: {:?}",
+        config.ignored_fields
+    );
 }
 
 #[test]
