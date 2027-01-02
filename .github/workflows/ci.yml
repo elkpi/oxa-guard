@@ -81,3 +81,21 @@ jobs:
               exit 1
               ;;
           esac
+
+  diff-coverage:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: diff-coverage
+      - name: Check diff coverage
+        env:
+          COVERAGE_MIN: "80"
+          COVERAGE_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+        run: ./scripts/diff-coverage.sh "$COVERAGE_BASE"
