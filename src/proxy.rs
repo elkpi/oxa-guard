@@ -4,11 +4,13 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::Request;
 use http::HeaderMap;
+use http::header::{HeaderName, HeaderValue};
 use reqwest::Client;
 use thiserror::Error;
-use url::Url;
 
-use crate::config::{Config, RouteConfig};
+use crate::config::{Config, RouteConfig, UpstreamConfig};
+
+const CLIENT_AUTH_HEADERS: [&str; 3] = ["authorization", "x-api-key", "api-key"];
 
 const HOP_BY_HOP: &[&str] = &[
     "connection",
@@ -31,7 +33,7 @@ pub enum ProxyError {
 
 pub struct Proxy {
     client: Client,
-    upstreams: BTreeMap<String, Url>,
+    upstreams: BTreeMap<String, UpstreamConfig>,
 }
 
 impl Proxy {
@@ -46,7 +48,7 @@ impl Proxy {
         let upstreams = config
             .upstreams
             .iter()
-            .map(|(name, upstream)| (name.clone(), upstream.base_url.clone()))
+            .map(|(name, upstream)| (name.clone(), upstream.clone()))
             .collect();
         Ok(Self { client, upstreams })
     }
@@ -71,10 +73,11 @@ impl Proxy {
         req: Request<Body>,
         route: &RouteConfig,
     ) -> Result<reqwest::Response, ProxyError> {
-        let base = self
+        let upstream = self
             .upstreams
             .get(&route.upstream)
             .ok_or_else(|| ProxyError::UnknownUpstream(route.upstream.clone()))?;
+        let base = &upstream.base_url;
 
         let (parts, body) = req.into_parts();
         let mut url = base.clone();
@@ -83,13 +86,46 @@ impl Proxy {
             url.set_query(Some(query));
         }
 
-        let headers = filter_request_headers(&parts.headers);
+        let mut headers = filter_request_headers(&parts.headers);
+        apply_upstream_auth(&mut headers, upstream);
         let mut builder = self.client.request(parts.method, url);
         for (name, value) in &headers {
             builder = builder.header(name, value);
         }
         let body = reqwest::Body::wrap_stream(body.into_data_stream());
         Ok(builder.body(body).send().await?)
+    }
+}
+
+pub(crate) fn apply_upstream_auth(headers: &mut HeaderMap, upstream: &UpstreamConfig) {
+    let mut configured: Vec<(HeaderName, HeaderValue)> = Vec::new();
+    if let Some(api_key) = upstream.api_key.as_deref().filter(|key| !key.is_empty()) {
+        if let Ok(value) = HeaderValue::from_str(&format!("Bearer {api_key}")) {
+            configured.push((HeaderName::from_static("authorization"), value));
+        }
+        if let Ok(value) = HeaderValue::from_str(api_key) {
+            configured.push((HeaderName::from_static("x-api-key"), value));
+        }
+    }
+    for (name, value) in &upstream.headers {
+        if let (Ok(name), Ok(value)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            configured.push((name, value));
+        }
+    }
+
+    let overrides_client_auth = configured
+        .iter()
+        .any(|(name, _)| CLIENT_AUTH_HEADERS.contains(&name.as_str()));
+    if overrides_client_auth {
+        for name in CLIENT_AUTH_HEADERS {
+            headers.remove(name);
+        }
+    }
+    for (name, value) in configured {
+        headers.insert(name, value);
     }
 }
 
