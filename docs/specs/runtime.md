@@ -61,7 +61,7 @@ oxa-guard/
 
 ## 3. 构建约束
 
-- `panic = "unwind"`，HTTP 请求处理入口（`proxy_handler`）与所有经 `ConnectionTracker` 跟踪的 WebSocket 连接任务外层统一包 `catch_unwind`；panic 时分别返回 HTTP 500 或结束连接任务，递增 `errors_total` 并释放 `active` 连接计数，日志只记录固定的 panic 事件文本、不打印 panic payload（避免携带请求数据）；
+- `panic = "unwind"`，HTTP 请求处理入口（`proxy_handler`）与所有经 `ConnectionTracker` 跟踪的 WebSocket 连接任务外层统一包 `catch_unwind`；同时 `logging::init` 安装全局安全 panic hook（只输出固定的 `panic` 事件标识与源码 `location` 文件/行/列号，**绝不输出 panic payload 字符串**，避免默认 panic hook 在 `catch_unwind` 前把请求内容写到 stderr）。panic 时 HTTP 返回 500 并递增 `errors_total`，WS 连接任务记 `connections_total{outcome="error"}`、`errors_total{reason="protocol"}` 并释放 `active` 连接计数与 gauge（`ConnectionTracker` 在 `tokio::spawn` 前创建 RAII guard 并 move 进任务，`close_all` 使用 `send_replace(true)` 持久保存关闭状态供后订阅任务读取）；上游 `reqwest::Error` 返回上层记录前统一调用 `without_url()` 去除 URL 与 query；
 - release：`lto = true`、`codegen-units = 1`、`strip = true`；
 - 静态构建：`rustup target add <target>` + `musl-tools`（原生架构，`scripts/build-static.sh`），或 `cargo-zigbuild`（交叉）；`ring` 含 C/汇编代码，需要对应 target 的 C 编译器；
 - TLS 只用 rustls，不引入 `native-tls` / `openssl`；

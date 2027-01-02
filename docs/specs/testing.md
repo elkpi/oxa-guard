@@ -30,7 +30,7 @@
 - `tests/client_ip_log_test.rs`：请求日志携带 `client_ip`（`X-Forwarded-For` 首值 / `X-Real-IP` / 对端 socket IP / `-` 回退，非法代理头忽略，请求内 warning 继承 span）。
 - `tests/upstream_auth_test.rs`：upstream 配置 `api_key` 或认证 `headers` 时替换客户端认证头且不透传客户端 AK，未配置时透传，非认证自定义头不影响客户端认证；配置校验错误与日志均不泄露密钥值。
 - `tests/websocket_*_test.rs`：WS 静态规划、消息解析/guard/响应 model patch、原生握手与 NativeWs 状态机、HttpSse warmup/full retry/中断/SSE/JSON/error 转换、真实 socket 集成（101 metadata、426 降级、分片 1009、背压、shutdown、普通 HTTP 回归）与观测/隐私；使用 `ScriptedPeer` 做确定性背压与状态机测试。
-- `tests/codex_catalog_test.rs`：Codex 模型目录注入（默认开启、官方 `auto_review` 策略内嵌与自定义覆盖、幂等不重复、非 Codex 纯透传、关闭开关、上游非 2xx 透传、缺少 `models` 数组 502、自定义上游路径 `rewrite_path`、路径尾斜杠与 `/models` 识别、注入指标）。
+- `tests/codex_catalog_test.rs`：Codex 模型目录注入与策略（默认开启、`gateway` 策略统一覆盖上游 `auto_review_model_override`、`upstream` 策略保留上游 override、自定义 slug 与路由匹配校验、官方 `auto_review` 策略内嵌与自定义覆盖、幂等不重复、非 Codex UA/普通请求纯透传、关闭开关、上游非 2xx 透传、合法 JSON 缺 `models` 或类型错误 502、上游错误日志不含 query、旧客户端 `<0.166` 1 MiB 裁剪保护、自定义 `rewrite_path`、路径尾斜杠与 `/models` 识别、注入指标）。
 
 ## 4. 真实 agent 验证
 
