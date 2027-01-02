@@ -10,5 +10,6 @@ pub mod route;
 pub mod server;
 pub mod sse;
 pub mod websocket;
+pub mod websocket_http;
 pub mod websocket_native;
 pub mod wire;
