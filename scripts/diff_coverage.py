@@ -16,7 +16,11 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
+
+COMMENT_MARKER = "<!-- oxa-guard-diff-coverage -->"
 
 
 def run(cmd: list[str], *, env: dict[str, str] | None = None, capture: bool = False) -> str:
@@ -227,9 +231,14 @@ def format_ranges(lines: list[int]) -> str:
     return ",".join(ranges)
 
 
-def report(
-    added: dict[str, set[int]], lcov_lines: dict[str, dict[int, int]], min_pct: float
-) -> bool:
+def build_summary(
+    added: dict[str, set[int]],
+    lcov_lines: dict[str, dict[int, int]],
+    min_pct: float,
+    base_ref: str,
+    merge_base: str,
+) -> dict:
+    files: list[dict] = []
     total_coverable = 0
     total_covered = 0
     for path in sorted(added):
@@ -237,24 +246,175 @@ def report(
             continue
         instrumented = lcov_lines.get(path, {})
         coverable = sorted(l for l in added[path] if l in instrumented)
+        if not coverable:
+            continue
         covered = [l for l in coverable if instrumented[l] > 0]
         uncovered = [l for l in coverable if instrumented[l] == 0]
+        pct = round(len(covered) / len(coverable) * 100, 2)
         total_coverable += len(coverable)
         total_covered += len(covered)
-        if coverable:
-            pct = round(len(covered) / len(coverable) * 100, 2)
-            extra = f"  未覆盖行: {format_ranges(uncovered)}" if uncovered else ""
-            print(f"  {path}: {len(covered)}/{len(coverable)} ({pct:.2f}%){extra}")
+        files.append(
+            {
+                "path": path,
+                "covered": len(covered),
+                "coverable": len(coverable),
+                "pct": pct,
+                "uncovered_ranges": format_ranges(uncovered),
+            }
+        )
 
-    if total_coverable == 0:
+    pct = round(total_covered / total_coverable * 100, 2) if total_coverable else 0.0
+    no_lines = total_coverable == 0
+    ok = True if no_lines else pct >= min_pct
+    return {
+        "base": base_ref,
+        "merge_base": merge_base,
+        "min_pct": min_pct,
+        "total_covered": total_covered,
+        "total_coverable": total_coverable,
+        "pct": pct,
+        "no_lines": no_lines,
+        "ok": ok,
+        "files": files,
+    }
+
+
+def render_markdown(summary: dict, run_url: str = "") -> str:
+    lines = [COMMENT_MARKER, "## 增量单测覆盖率", ""]
+    if summary["no_lines"]:
+        lines.append("- 本次改动没有 `src/` 下可执行变更行，视为 **PASS** ✅")
+    else:
+        icon = "✅" if summary["ok"] else "❌"
+        verdict = "通过" if summary["ok"] else "未达标"
+        lines.append(
+            f"- **合计覆盖率：{summary['pct']:.2f}%（{summary['total_covered']}/{summary['total_coverable']}）**"
+            f"　|　门槛：{summary['min_pct']:.2f}%　|　结果：{icon} {verdict}"
+        )
+    link = f"　·　[查看运行详情]({run_url})" if run_url else ""
+    lines.append(
+        f"- 对比基准：`{summary['base']}`（merge-base `{summary['merge_base'][:8]}`）{link}"
+    )
+    lines.append("")
+    if summary["files"]:
+        lines.append("| 文件 | 覆盖行 / 可执行变更行 | 覆盖率 | 未覆盖行 |")
+        lines.append("|---|---:|---:|---|")
+        for f in summary["files"]:
+            uncovered = f"`{f['uncovered_ranges']}`" if f["uncovered_ranges"] else "-"
+            lines.append(
+                f"| `{f['path']}` | {f['covered']}/{f['coverable']} | {f['pct']:.2f}% | {uncovered} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def status_description(summary: dict) -> str:
+    if summary["no_lines"]:
+        return "增量覆盖率：无 src/ 可执行变更行（通过）"
+    return (
+        f"增量覆盖率 {summary['pct']:.2f}%（{summary['total_covered']}/{summary['total_coverable']}），"
+        f"门槛 {summary['min_pct']:.2f}%"
+    )
+
+
+def print_text_summary(summary: dict) -> None:
+    for f in summary["files"]:
+        extra = f"  未覆盖行: {f['uncovered_ranges']}" if f["uncovered_ranges"] else ""
+        print(f"  {f['path']}: {f['covered']}/{f['coverable']} ({f['pct']:.2f}%){extra}")
+    if summary["no_lines"]:
         print("增量覆盖率: 无 src/ 下可执行变更行，视为通过")
-        return True
+    else:
+        verdict = "PASS" if summary["ok"] else "FAIL"
+        print(
+            f"合计增量覆盖率: {summary['total_covered']}/{summary['total_coverable']} = "
+            f"{summary['pct']:.2f}%（门槛 {summary['min_pct']:.2f}%）→ {verdict}"
+        )
 
-    pct = round(total_covered / total_coverable * 100, 2)
-    ok = pct >= min_pct
-    verdict = "PASS" if ok else "FAIL"
-    print(f"合计增量覆盖率: {total_covered}/{total_coverable} = {pct:.2f}%（门槛 {min_pct:.2f}%）→ {verdict}")
-    return ok
+
+def github_api(method: str, url: str, token: str, payload: dict | None = None):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", f"Bearer {token}")
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("X-GitHub-Api-Version", "2022-11-28")
+    req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        body = resp.read().decode("utf-8")
+        return json.loads(body) if body else {}
+
+
+def publish_github_report(summary: dict) -> None:
+    token = os.environ.get("GITHUB_TOKEN", "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    if not token or not repo:
+        print("未设置 GITHUB_TOKEN / GITHUB_REPOSITORY，跳过 PR 评论与状态上报")
+        return
+
+    api_base = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
+    event: dict = {}
+    event_path = os.environ.get("GITHUB_EVENT_PATH", "")
+    if event_path and os.path.exists(event_path):
+        try:
+            event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            event = {}
+
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    run_url = f"{server_url}/{repo}/actions/runs/{run_id}" if run_id else ""
+
+    head_sha = (
+        (event.get("pull_request") or {}).get("head", {}).get("sha")
+        or event.get("after")
+        or run(["git", "rev-parse", "HEAD"], capture=True).strip()
+    )
+
+    try:
+        if event_name == "pull_request":
+            pr_number = (event.get("pull_request") or {}).get("number")
+            if pr_number:
+                md = render_markdown(summary, run_url)
+                comments = github_api(
+                    "GET",
+                    f"{api_base}/repos/{repo}/issues/{pr_number}/comments?per_page=100",
+                    token,
+                )
+                existing = next(
+                    (c for c in comments if COMMENT_MARKER in (c.get("body") or "")),
+                    None,
+                )
+                if existing:
+                    github_api(
+                        "PATCH",
+                        f"{api_base}/repos/{repo}/issues/comments/{existing['id']}",
+                        token,
+                        {"body": md},
+                    )
+                else:
+                    github_api(
+                        "POST",
+                        f"{api_base}/repos/{repo}/issues/{pr_number}/comments",
+                        token,
+                        {"body": md},
+                    )
+                print(f"PR #{pr_number} 覆盖率评论已更新")
+
+        desc = status_description(summary)[:140]
+        github_api(
+            "POST",
+            f"{api_base}/repos/{repo}/statuses/{head_sha}",
+            token,
+            {
+                "context": "diff-coverage-report",
+                "state": "success" if summary["ok"] else "failure",
+                "description": desc,
+                "target_url": run_url or None,
+            },
+        )
+        print(f"Commit status 已上报: {desc}")
+    except (urllib.error.URLError, urllib.error.HTTPError, OSError, KeyError) as exc:
+        # Publishing must never mask the real coverage/test gate result (e.g. read-only token on fork PRs).
+        print(f"WARNING: 上报覆盖率到 PR 失败（不影响测试结果判定）: {exc}", file=sys.stderr)
 
 
 def main() -> int:
@@ -275,12 +435,32 @@ def main() -> int:
         help="merge with previous .profraw runs instead of cleaning them first",
     )
     parser.add_argument("--lcov", default=None, help="use an existing LCOV file without running tests")
+    parser.add_argument(
+        "--publish",
+        action="store_true",
+        help="only publish an existing report.json to GitHub PR comment / commit status",
+    )
+    parser.add_argument(
+        "--report-json",
+        default=None,
+        help="path to report.json (default <repo>/target/coverage/report.json)",
+    )
     args = parser.parse_args()
 
     repo_root = Path(
         args.repo_root
         or run(["git", "rev-parse", "--show-toplevel"], capture=True).strip()
     ).resolve()
+    report_json_path = Path(args.report_json) if args.report_json else repo_root / "target/coverage/report.json"
+
+    if args.publish:
+        if not report_json_path.is_file():
+            print(f"未找到 {report_json_path}（测试或构建阶段已提前失败），跳过上报")
+            return 0
+        summary = json.loads(report_json_path.read_text(encoding="utf-8"))
+        publish_github_report(summary)
+        return 0
+
     base_ref = (
         args.base
         or args.base_pos
@@ -320,7 +500,26 @@ def main() -> int:
     added, merge_base = parse_added_lines(repo_root, base_ref)
     lcov_lines = parse_lcov(lcov_path, repo_root)
     print(f"增量范围: {base_ref} (merge-base {merge_base[:12]}) 到当前工作区")
-    return 0 if report(added, lcov_lines, args.min) else 1
+
+    summary = build_summary(added, lcov_lines, args.min, base_ref, merge_base)
+    report_json_path.parent.mkdir(parents=True, exist_ok=True)
+    report_json_path.write_text(
+        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    repo_slug = os.environ.get("GITHUB_REPOSITORY", "")
+    run_url = f"{server_url}/{repo_slug}/actions/runs/{run_id}" if (run_id and repo_slug) else ""
+    md = render_markdown(summary, run_url)
+    report_json_path.with_suffix(".md").write_text(md, encoding="utf-8")
+
+    step_summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if step_summary:
+        with open(step_summary, "a", encoding="utf-8") as fh:
+            fh.write(md)
+
+    print_text_summary(summary)
+    return 0 if summary["ok"] else 1
 
 
 if __name__ == "__main__":
