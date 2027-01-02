@@ -7,7 +7,7 @@
 - `sse.rs`：多行 data、注释、CRLF、半包/粘包、最后一个 `message_delta` 扣帧。
 - Claude verdict 映射：evaluated/flagged/unavailable、缺失 id、非法 JSON。
 - dsh / Codex 改写：三种 face 的 model/reasoning 字段位置。
-- 配置校验：未知字段、重复 route、未知引用、`policy` / `policy_file` 互斥与文件读取；`logging` 轮转字段、相对路径解析与零值校验。
+- 配置校验：未知字段忽略并记录 `ignored_fields` / 输出 `WARN` 日志（已知字段类型错误仍拒绝）、重复 route、未知引用、`policy` / `policy_file` 互斥与文件读取；`logging` 轮转字段、相对路径解析与零值校验。
 
 ## 2. 夹具与快照
 
