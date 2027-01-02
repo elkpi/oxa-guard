@@ -5,7 +5,8 @@
 - 只看 `model`：`match.model = ["codex-auto-review"]`，可通过配置追加模型目录里的 `auto_review_model_override` 值。
 - 不读 body 语义；不依赖 `guardian` / `auto_review` 等标记。
 - 这样即使 Codex 升级 reviewer 请求 body，只要模型名不变就不受影响。
-- **M0 实测限制（Codex 0.180.0）**：只有 provider 模型目录广告 `codex-auto-review` 或配置 override 时 reviewer `model` 才是 `codex-auto-review`；无模型目录时 Codex 回退使用主模型 `model`，但请求 body 仍带 `client_metadata.x-openai-subagent = "guardian"`。当前 guard 仍按模型路由，无目录回退场景不会被 `model` 路由命中；若要覆盖需另行评审，不静默改为 body 语义路由。
+- **模型目录注入（默认开启）**：当 Codex 配置 `model_catalog_url` 指向 oxa-guard 的 `/v1/models`（明文 `http://` `base_url` 下不配置 `model_catalog_url` 时 Codex 不会请求目录）时，oxa-guard 默认通过 `codex_catalog_inject` 在内存中从上游 `/v1/codex/models` 拉取目录并注入 `codex_catalog_model`（默认 `codex-auto-review`），使 reviewer `model` 为 `codex-auto-review` 并命中 `model` 路由，无需本地目录文件或额外服务。
+- **无目录时的行为**：如果 Codex 没有拉取到包含 reviewer 模型的目录（例如未配置 `model_catalog_url` 或显式关闭注入），Codex 0.180.0 会回退使用主模型 `model`（仍带 `client_metadata.x-openai-subagent = "guardian"`），此时不会命中 `model` 路由；网关不静默改为 body 语义路由。
 
 ## 2. 改写
 

@@ -3,6 +3,10 @@
 ## 1. 完整示例
 
 ```toml
+# 可选：Codex 模型目录内存注入（默认开启），使 Codex reviewer 默认使用 codex-auto-review 并命中 codex-review 路由
+# codex_catalog_inject = true
+# codex_catalog_model = "codex-auto-review"
+
 [server]
 listen = "127.0.0.1:3426"
 max_body_bytes = 33554432            # 32 MiB；超过的 guarded 请求返回 413
@@ -31,9 +35,6 @@ base_url = "http://127.0.0.1:3425"
 supports_websockets = true            # 可选，默认 false；下游 Responses WS 时优先原生上游 WS，不支持则内部降级 HTTP/SSE
 # api_key = "sk-..."                 # 可选：配置后使用网关侧 AK 对接，不再透传客户端 AK；默认不配置则透传客户端认证头
 # [upstreams.magpie.headers]         # 可选：附加/覆盖发往该 upstream 的请求头（如自定义鉴权头）
-
-[upstreams.codex-catalog]
-base_url = "http://127.0.0.1:8317"
 
 [classifiers.default]
 upstream = "magpie"
@@ -65,14 +66,6 @@ restore_response_model = true
 on_error = "fail"
 
 # 路由按 priority 升序匹配，第一个命中生效。
-[[routes]]
-name = "models-codex"
-priority = 5
-match = { path_prefix = "/codex/v1/models" }
-action = "passthrough"
-upstream = "codex-catalog"
-rewrite_path = "/v1/models"
-
 [[routes]]
 name = "models-default"
 priority = 10
@@ -137,6 +130,13 @@ upstream = "magpie"
 ```
 
 ## 2. 字段说明
+
+### 顶层模型目录注入配置
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `codex_catalog_inject` | `true` | 对 Codex 模型目录请求（`GET` 且路径为 `/v1/models` 或以 `/v1/models` 结尾，且带 `client_version` query 或 `codex*` `originator` 头）在内存中注入 reviewer 模型。非 Codex 的 `/v1/models` 请求保持纯透传。设为 `false` 可整体关闭 |
+| `codex_catalog_model` | `"codex-auto-review"` | 注入的 reviewer 模型 slug；注入条目使用 `visibility = "hide"`、`supported_in_api = true`、`default_reasoning_level = "low"` 等默认字段。不能为空字符串；上游目录已存在该 `slug` 时不重复注入。上游默认从 `/v1/codex/models` 拉取（若 route 设置了 `rewrite_path` 则使用 `rewrite_path`），原 query 与认证透传，不写本地文件 |
 
 ### `[server]`
 
@@ -214,7 +214,8 @@ upstream = "magpie"
 - `logging.file` 为空字符串、`logging.max_file_size` 为 0 或格式非法、`logging.max_log_files = 0`；
 - `logging.session_id_prefix` 包含换行符等控制字符；
 - `upstreams.<name>.api_key` 为空字符串或不是合法 HTTP header 值；
-- `upstreams.<name>.headers` 包含非法 header 名或非法 header 值。
+- `upstreams.<name>.headers` 包含非法 header 名或非法 header 值；
+- `codex_catalog_inject = true` 时 `codex_catalog_model` 为空字符串或纯空白。
 
 **未知字段处理**：所有配置表（含 `routes` / `routes.match` / `upstreams.*` / `classifiers.*` 等嵌套表）遇到不认识的字段不再拒绝启动，而是忽略该字段，并在日志初始化完成后逐条输出 `WARN` 日志（消息 `unknown config field ignored`，字段 `field` 为完整路径，如 `logging.unknown_log`、`routes[0].match.unknown_match`、`upstreams.magpie.foo`），便于排查配置拼写错误。已知字段的类型错误或非法取值仍按上表拒绝启动；若 `logging.level` 过滤级别高于 `warn`（如 `error`），按日志过滤规则不输出该 warning。
 

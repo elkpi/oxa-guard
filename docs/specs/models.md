@@ -1,46 +1,57 @@
 # 模型目录（models）
 
-## 1. v1：透传
+## 1. 普通模型列表透传
 
-- `GET /v1/models`、`GET /v1/models/{id}` 按 route 转发。
-- 独立配置 `model_catalogs`：
+- 非 Codex 目录请求的 `GET /v1/models`、`GET /v1/models/{id}` 按 route 透传，不解析、不修改响应。
+- 客户端（如 OpenAI SDK、Claude Code 辅助查询）不带 Codex 目录特征时，即使 `codex_catalog_inject = true` 也保持纯透传。
+
+## 2. Codex 模型目录注入（默认开启）
+
+### 2.1 配置
 
 ```toml
-[[routes]]
-name = "models-default"
-priority = 10
-match = { path_prefix = "/v1/models" }
-action = "passthrough"
-upstream = "magpie"
-
-[[routes]]
-name = "models-codex"
-priority = 5
-match = { path_prefix = "/codex/v1/models" }
-action = "passthrough"
-upstream = "codex-catalog"
-rewrite_path = "/v1/models"
+codex_catalog_inject = true            # 可选，默认 true
+codex_catalog_model = "codex-auto-review"  # 可选，默认 "codex-auto-review"
 ```
 
-- `upstream` 的 base_url 可以与 chat upstream 不同（Codex 的 catalog 单独配置）。
-- 认证、query、header 原样转发；不解析模型列表，不做缓存（后续可加 TTL 缓存）。
-- 客户端配置：
-  - Claude Code：`ANTHROPIC_BASE_URL` 指向网关即可，模型列表走网关 `/v1/models`。
-  - Codex：`model_catalog_url = "http://127.0.0.1:3426/codex/v1/models"`，由网关转发到实际 catalog。
-  - dsh：provider `baseURL` 指向网关，模型发现走网关 `/v1/models`。
+- `codex_catalog_model` 配置后不能为空字符串（或纯空白），否则配置校验失败。
+- 两项配置保存在网关内存与每次请求的处理过程中，**不写本地模型目录文件，也不需要独立模型目录服务**。
 
-## 2. 后续：受控目录
+### 2.2 触发条件
 
-预留 `model_catalog` 配置结构（v1 不实现）：
+同时满足以下条件时进入内存注入分支，否则走原有 route 透传：
 
-- 逻辑模型名 → 上游模型名；
-- 按 agent/protocol 过滤可见模型；
-- 提供 context window / max output / reasoning 档位元数据；
-- 请求侧按逻辑名映射到上游模型；
-- 目的：修复 Claude Code 对自定义模型按 1m context 处理的问题，并精确控制每个 agent 能看到/使用的模型。
+1. 请求方法为 `GET`，`server` 路由表已匹配到 route（通常复用 `path_prefix = "/v1/models"` 的 passthrough 路由，无需额外配置）；
+2. `codex_catalog_inject = true`；
+3. 请求 path 为 `/v1/models` 或以 `/v1/models` 结尾（如 `/codex/v1/models`）；
+4. 具备 Codex 目录请求特征（满足其一）：query 含 `client_version` 参数，或 `originator` header 以 `codex` 开头（大小写不敏感）。
 
-## 3. 未决
+### 2.3 上游请求与内存注入
 
-- Claude Code 期望的 `/v1/models` schema（Anthropic 风格还是 OpenAI 风格）需要 M0 抓包确认。
-- Codex 的 `model_catalog_url` 是独立服务；可达性需在部署时确认，并确认是否由网关代理或直接在 Codex 配置中指向网关。
-- 是否需要在 v1.1 引入受控目录，取决于 context window 和模型可见性问题的实际影响。
+- 上游目录地址：`upstream.base_url` 的 path 替换为 `route.rewrite_path`（若设置）或默认 **`/v1/codex/models`**；原 query（含 `client_version`）透传。上游 magpie 在携带 `client_version` 时返回完整 Codex 格式目录 `{"models": [...]}`。
+- 复用 `Proxy` 的 HTTP client（连接池、超时、rustls）与认证/header 规则（`filter_request_headers` + `apply_upstream_auth`）；向上游发送时移除 `accept-encoding`，确保网关能直接解析未压缩 JSON。
+- 上游返回非 2xx：原样透传状态码、过滤后的响应头与 body，不注入模型。
+- 上游返回 2xx：
+  - 有界读取 body（上限 `server.max_body_bytes`），解析为 JSON；
+  - 若 `models` 数组中已存在 `slug == codex_catalog_model` 的条目，保留上游原条目、不重复注入；
+  - 否则在 `models` 末尾注入一条模型描述（上游非 JSON 或缺少 `models` 数组时返回 `502` wrapped/openai error，不伪造目录）；
+  - 序列化后返回 `200`，`Content-Type: application/json`；因 body 已被修改，移除上游 `etag`、`content-encoding`、`content-length`、`transfer-encoding` 等头。
+- 注入条目默认字段（以 `codex-auto-review` 为例）：
+  - `slug` / `display_name`：`codex_catalog_model` 配置值；
+  - `visibility`：`"hide"`（仅用于 reviewer，不在用户模型选择列表展示）；
+  - `supported_in_api`：`true`；
+  - `default_reasoning_level`：`"low"`；
+  - `supported_reasoning_levels`：包含 `low` 档位说明；
+  - `shell_type`：优先取上游目录首个模型的 `shell_type`，缺失时为 `"shell_command"`；
+  - `priority`：`43`；`support_verbosity`：`false`；`truncation_policy`：`{"mode": "tokens", "limit": 10000}`；`experimental_supported_tools`：`[]`。
+
+### 2.4 与 Codex 客户端配合
+
+- Codex 0.180.0 在 `base_url` 为明文 `http://` 且**未配置** `model_catalog_url` 时不会发起模型目录请求（`supports_gateway_catalog` 要求 https 或显式 `model_catalog_url`）。因此 Codex 侧需配置：
+  `model_catalog_url = "http://<oxa-guard>/v1/models"`（或其他以 `/v1/models` 结尾的网关地址）。
+- Codex 会请求 `GET {model_catalog_url}?client_version=<version>`，要求响应为 `{"models": [...]}`（不是 OpenAI `{"data": [...]}`）。网关注入 `codex-auto-review` 后，Codex 的 reviewer 请求 `model = codex-auto-review`，从而命中 `codex-review` 路由与 `codex_review` guard。
+- 客户端 Codex 自身的目录缓存（内存与 `models_cache.json`）由 Codex 管理；oxa-guard 不缓存、不落盘模型目录。
+
+## 3. 其他模型目录路由
+
+- 若上游本身已是 Codex 原生目录格式且无需注入，可保持 `action = "passthrough"` 并配置 `codex_catalog_inject = false`，或使用普通 `rewrite_path` 转发。

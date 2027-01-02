@@ -38,7 +38,7 @@ on_error = "fail"               # fail | passthrough
 - **dsh 官方 Auto review**：`system_prefix = "REVIEW_POLICY"`，`source = "auto"`，`target = "same"`。三种 face 都匹配；这是唯一需要读 system prompt 的规则。
 - **Codex reviewer**：`model = ["codex-auto-review"]`（可加模型目录里的 override 值），`source = "openai_responses"`，`target = "openai_responses"`。按模型路由，不解析 body 语义。
 - **Responses WebSocket**：握手阶段没有 body，`WsHandshakePlanner` 只按 `path` / `path_prefix` / `protocol` / `header` 收集所有可达候选；`model` / `system_prefix` 延迟到每条 `response.create`。候选必须是 Responses 同 face，guard 仅允许 `codex_review` / `dsh_review` / 无 guard。所有候选的 ConnectionKey（upstream + 有效 `rewrite_path` + 原始 query）必须一致，否则返回 `426`；消息阶段再做完整 route 匹配并校验 ConnectionKey。详见 [websocket.md](websocket.md)。
-- **models**：单独 route，`path_prefix = "/v1/models"`，`action = "passthrough"`，`upstream = "model-catalog"`。Codex 的独立 catalog 可以用路径前缀区分（例如 `/codex/v1/models` + `rewrite_path = "/v1/models"`）。
+- **models**：单独 route，`path_prefix = "/v1/models"`，`action = "passthrough"`，`upstream = "magpie"`（或模型目录 upstream）。默认开启的 `codex_catalog_inject` 会在命中该路由且识别为 Codex 目录请求时在内存中注入 `codex_catalog_model`（见 [models.md](models.md)），无需单独的 `codex-catalog` upstream 或本地文件；非 Codex 请求仍纯透传。
 
 ## 4. 防递归
 
@@ -50,15 +50,7 @@ on_error = "fail"               # fail | passthrough
 
 ```toml
 [[routes]]
-name = "models-codex"
-priority = 5
-match = { path_prefix = "/codex/v1/models" }
-action = "passthrough"
-upstream = "codex-catalog"
-rewrite_path = "/v1/models"
-
-[[routes]]
-name = "models-default"
+name = "models"
 priority = 10
 match = { path_prefix = "/v1/models" }
 action = "passthrough"
